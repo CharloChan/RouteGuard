@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Unified RouteGuard builder: compiles native helpers, builds the macOS app,
+generates dist/manifest.json with SHA-256 digests, and optionally runs tests.
+Zero dependency on temporary work/ directories.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DAEMON_DIR = ROOT / 'daemon'
+HELPERS_DIR = ROOT / 'helpers'
+APP_DIR = ROOT / 'app'
+DOCS_DIR = ROOT / 'docs'
+TESTS_DIR = ROOT / 'tests'
+DIST_DIR = ROOT / 'dist'
+
+PRODUCTION_MODULES = [
+    'boot_runtime.py',
+    'chrome_probe.py',
+    'configuration.py',
+    'connectivity.py',
+    'delegates.py',
+    'domain_learning.py',
+    'guard_service.py',
+    'guardlib.py',
+    'health.py',
+    'ipv4_gateway.py',
+    'launch_gate.py',
+    'leak_checks.py',
+    'lifecycle.py',
+    'network_watch.py',
+    'protected_apps.py',
+    'recovery.py',
+    'redact.py',
+    'resident.py',
+    'self_profile.py',
+]
+
+APP_SWIFT_SOURCES = [
+    'LiveGuard.swift',
+    'GuardDesignSystem.swift',
+    'OnboardingViews.swift',
+    'UnifiedGuard.swift',
+    'DailyViews.swift',
+    'WiFiIncident.swift',
+    'GuardApp.swift',
+]
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_backend_revision() -> int:
+    sys.path.insert(0, str(DAEMON_DIR))
+    import resident
+    return int(resident.BACKEND_REVISION)
+
+
+def list_vendor_files():
+    vendor = DAEMON_DIR / 'vendor'
+    if not vendor.exists():
+        return []
+    return [
+        str(p.relative_to(DAEMON_DIR))
+        for p in sorted(vendor.rglob('*'))
+        if p.is_file() and (p.suffix == '.py' or p.name.endswith('LICENSE.txt'))
+    ]
+
+
+def swift_env_and_cache(tmp_root: Path):
+    cache_dir = tmp_root / 'module-cache'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env['TMPDIR'] = str(tmp_root)
+    return env, ['-module-cache-path', str(cache_dir)]
+
+
+def build_helpers(dist: Path):
+    dist.mkdir(parents=True, exist_ok=True)
+    canary_bin = dist / 'GuardExecCanary'
+    subprocess.run(
+        ['clang', '-O2', str(HELPERS_DIR / 'GuardExecCanary.c'), '-o', str(canary_bin)],
+        check=True,
+    )
+    canary_bin.chmod(0o755)
+
+    sleep_bin = dist / 'SleepFence'
+    with tempfile.TemporaryDirectory(prefix='routeguard-swift-', dir='/tmp') as tmp:
+        env, cache_flags = swift_env_and_cache(Path(tmp))
+        subprocess.run(
+            [
+                'swiftc',
+                '-O',
+                *cache_flags,
+                '-import-objc-header',
+                str(HELPERS_DIR / 'PowerMessages.h'),
+                str(HELPERS_DIR / 'SleepFence.swift'),
+                '-o',
+                str(sleep_bin),
+            ],
+            env=env,
+            check=True,
+        )
+    sleep_bin.chmod(0o700)
+    return canary_bin, sleep_bin
+
+
+# A self-signed code signing certificate with this name, created once in the login keychain,
+# keeps the app's identity stable across rebuilds. Ad-hoc signatures change every build, and
+# macOS then drops privacy grants such as Input Monitoring after each upgrade.
+STABLE_SIGNING_IDENTITY = 'RouteGuard Local Signing'
+
+
+def default_sign_identity() -> str:
+    # Not '-v': a self-signed certificate is listed as untrusted (CSSMERR_TP_NOT_TRUSTED), yet it
+    # signs fine and gives a stable designated requirement; trust only matters to Gatekeeper.
+    found = subprocess.run(['security', 'find-identity', '-p', 'codesigning'], capture_output=True, text=True).stdout
+    if f'"{STABLE_SIGNING_IDENTITY}"' in found:
+        return STABLE_SIGNING_IDENTITY
+    print(f'注意：未找到签名证书「{STABLE_SIGNING_IDENTITY}」，本次使用临时签名；'
+          '安装后需在「系统设置 → 隐私与安全性 → 输入监控」重新授权线路保护。', flush=True)
+    return '-'
+
+
+def build_app(dist: Path, sign_identity: str = '-', install: bool = False) -> Path:
+    dist.mkdir(parents=True, exist_ok=True)
+    app_name = '线路保护.app'
+    final_app = dist / app_name
+
+    with tempfile.TemporaryDirectory(prefix='routeguard-app-', dir='/tmp') as tmp:
+        tmp_path = Path(tmp)
+        env, cache_flags = swift_env_and_cache(tmp_path)
+        staged = tmp_path / app_name
+        contents = staged / 'Contents'
+        macos_dir = contents / 'MacOS'
+        resources_dir = contents / 'Resources'
+        macos_dir.mkdir(parents=True)
+        resources_dir.mkdir(parents=True)
+
+        shutil.copyfile(APP_DIR / 'Info.plist', contents / 'Info.plist')
+        icon_src = APP_DIR / 'AppIcon.icns'
+        if icon_src.exists():
+            shutil.copyfile(icon_src, resources_dir / 'AppIcon.icns')
+        tools_dir = resources_dir / 'tools'
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        for script_name in ('emergency_recover.command', 'uninstall.command', 'uninstall.py'):
+            src_script = ROOT / 'scripts' / script_name
+            if src_script.exists():
+                dst_script = tools_dir / script_name
+                shutil.copyfile(src_script, dst_script)
+                if script_name.endswith('.command'):
+                    dst_script.chmod(0o755)
+        # The checklist runs the same prerequisite check as scripts/install.command; source-root
+        # tells it where that installer lives.
+        shutil.copyfile(DAEMON_DIR / 'preflight.py', tools_dir / 'preflight.py')
+        (tools_dir / 'source-root').write_text(str(ROOT) + '\n')
+
+        binary = macos_dir / 'RouteGuard'
+        subprocess.run(
+            [
+                'swiftc',
+                '-O',
+                *cache_flags,
+                '-parse-as-library',
+                *[str(APP_DIR / f) for f in APP_SWIFT_SOURCES],
+                '-o',
+                str(binary),
+            ],
+            env=env,
+            check=True,
+        )
+        binary.chmod(0o755)
+        subprocess.run(['/usr/bin/xattr', '-cr', str(staged)], check=False)
+        subprocess.run(['codesign', '--force', '--deep', '--sign', sign_identity, str(staged)], check=True)
+        subprocess.run(['codesign', '--verify', '--deep', '--strict', str(staged)], check=True)
+
+        def finalize_bundle(target: Path):
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(staged, target, copy_function=shutil.copyfile)
+            subprocess.run(['/usr/bin/xattr', '-cr', str(target)], check=False)
+            (target / 'Contents/MacOS/RouteGuard').chmod(0o755)
+            for cmd in (target / 'Contents/Resources/tools').glob('*.command'):
+                cmd.chmod(0o755)
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', str(target)], check=True)
+
+        finalize_bundle(final_app)
+
+        if install:
+            installed = Path.home() / 'Applications' / app_name
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            finalize_bundle(installed)
+
+    return final_app
+
+
+def write_manifest(dist: Path, canary_bin: Path, sleep_bin: Path) -> Path:
+    revision = load_backend_revision()
+    digests = {}
+    for rel in PRODUCTION_MODULES + list_vendor_files():
+        digests[rel] = sha256_file(DAEMON_DIR / rel)
+    digests['GuardExecCanary'] = sha256_file(canary_bin)
+    digests['SleepFence'] = sha256_file(sleep_bin)
+
+    manifest = {
+        'version': 2,
+        'backendRevision': revision,
+        'sha256': digests,
+    }
+    target = dist / 'manifest.json'
+    target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+    return target
+
+
+def run_swift_tests():
+    with tempfile.TemporaryDirectory(prefix='routeguard-swift-test-', dir='/tmp') as tmp:
+        tmp_path = Path(tmp)
+        env, cache_flags = swift_env_and_cache(tmp_path)
+        test_bin = tmp_path / 'LiveTests'
+        subprocess.run(
+            [
+                'swiftc', '-O', '-parse-as-library', *cache_flags,
+                str(APP_DIR / 'LiveGuard.swift'),
+                str(APP_DIR / 'GuardDesignSystem.swift'),
+                str(APP_DIR / 'OnboardingViews.swift'),
+                str(APP_DIR / 'WiFiIncident.swift'),
+                str(APP_DIR / 'UnifiedGuard.swift'),
+                str(APP_DIR / 'DailyViews.swift'),
+                str(APP_DIR / 'LiveTests.swift'),
+                '-o', str(test_bin),
+            ],
+            env=env,
+            check=True,
+        )
+        subprocess.run([str(test_bin)], check=True, env={**os.environ, 'ROUTEGUARD_PREFLIGHT': str(DAEMON_DIR / 'preflight.py')})
+
+
+def run_python_tests():
+    # tests/__init__.py puts daemon/ and scripts/ on sys.path, so this is the same
+    # command a developer runs by hand from the repository root.
+    subprocess.run(
+        [sys.executable, '-m', 'unittest', 'discover', '-s', str(TESTS_DIR), '-t', str(ROOT), '-p', 'test_*.py'],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Build RouteGuard helpers, app, and verified manifest.')
+    parser.add_argument('--sign', default=None, help=f'Codesign identity for 线路保护.app (default: "{STABLE_SIGNING_IDENTITY}" if present, else ad-hoc "-")')
+    parser.add_argument('--install-app', action='store_true', help='Install built 线路保护.app to ~/Applications')
+    parser.add_argument('--skip-app', action='store_true', help='Skip building the SwiftUI app')
+    parser.add_argument('--test', action='store_true', help='Run Swift and Python test suites after building')
+    args = parser.parse_args()
+
+    canary_bin, sleep_bin = build_helpers(DIST_DIR)
+    manifest_path = write_manifest(DIST_DIR, canary_bin, sleep_bin)
+    print(f'Built helpers & manifest: {manifest_path}')
+
+    if not args.skip_app:
+        app_path = build_app(DIST_DIR, sign_identity=args.sign or default_sign_identity(), install=args.install_app)
+        print(f'Built & verified app: {app_path}')
+
+    if args.test:
+        print('Running Swift LiveTests...')
+        run_swift_tests()
+        print('Running Python unit tests...')
+        run_python_tests()
+
+
+if __name__ == '__main__':
+    main()

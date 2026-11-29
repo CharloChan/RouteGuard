@@ -1,0 +1,233 @@
+"""Automatic service-domain discovery and delegate-flow enforcement (all simulated)."""
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import configuration as c
+import delegates
+import test_configuration as fixtures
+from domain_learning import RETENTION_SECONDS, DomainLearner
+from protected_apps import priority_rule_lines, service_domains
+
+APP = '/Applications/X.app'
+M = {'user': 'u', 'home': '/Users/u', 'apps': [{'path': APP, 'name': 'X', 'matchPrefix': APP + '/Contents/'}]}
+WEBKIT = '/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking'
+
+
+def conn(host, path='', port='5000', chains=('DIRECT',)):
+    return {'metadata': {'host': host, 'processPath': path, 'sourceIP': '198.18.0.1', 'sourcePort': port}, 'chains': list(chains)}
+
+
+class DelegateTests(unittest.TestCase):
+    def test_only_system_components_responsible_to_a_protected_app_are_delegates(self):
+        procs = {10: APP + '/Contents/MacOS/X', 20: WEBKIT, 30: WEBKIT, 40: '/usr/bin/git', 50: '/Applications/Other.app/Contents/MacOS/O'}
+        responsible = {20: 10, 30: 50, 40: 10}
+        with patch('delegates.responsible_pid', side_effect=lambda pid: responsible.get(pid, pid)):
+            self.assertEqual(delegates.delegate_processes(M, procs), {20: APP})
+
+    def test_no_running_protected_app_means_no_lookups(self):
+        with patch('delegates.responsible_pid') as lookup:
+            self.assertEqual(delegates.delegate_processes(M, {20: WEBKIT}), {})
+        lookup.assert_not_called()
+
+    def test_missing_system_attribution_fails_loudly(self):
+        with patch('delegates._responsible', None), self.assertRaisesRegex(RuntimeError, '责任进程'):
+            delegates.responsible_pid(1)
+
+    def test_lsof_sockets_map_to_owner(self):
+        out = 'p20\nf73\nn198.18.0.1:59096->198.18.0.32:443\nf74\nn*:5353\np21\nf3\nn[fe80::1]:123\n'
+        with patch('delegates.cmd', return_value=Mock(stdout=out)):
+            owners = delegates.socket_owners({20: APP, 21: '/Applications/Y.app'})
+        self.assertEqual(owners[('198.18.0.1', '59096')], APP)
+        self.assertEqual(owners[('*', '5353')], APP)
+        self.assertEqual(owners[('fe80::1', '123')], '/Applications/Y.app')
+
+
+class LearnerTests(unittest.TestCase):
+    def learner(self, d):
+        return DomainLearner(Path(d) / 'learned.json')
+
+    def test_exclusive_hosts_apply_and_shared_hosts_never_do(self):
+        with tempfile.TemporaryDirectory() as d:
+            l = self.learner(d)
+            sockets = {('198.18.0.1', '7'): APP}
+            l.observe([
+                conn('chatgpt.com', APP + '/Contents/MacOS/X'),
+                conn('auth.openai.com', WEBKIT, port='7'),        # delegate flow, attributed by socket
+                conn('www.google.com', APP + '/Contents/MacOS/X'),
+                conn('www.google.com', '/Applications/Chrome.app/Contents/MacOS/Chrome'),
+                conn('google.com', APP + '/Contents/MacOS/X'),     # would cover www.google.com: shared
+                conn('198.18.0.40', APP + '/Contents/MacOS/X'),    # not a hostname
+            ], M, sockets)
+            self.assertEqual(set(l.exclusive(APP)), {'chatgpt.com', 'auth.openai.com'})
+            self.assertEqual(DomainLearner(Path(d) / 'learned.json').exclusive(APP), l.exclusive(APP))
+
+    def test_cached_classification_follows_new_observations(self):
+        with tempfile.TemporaryDirectory() as d:
+            l = self.learner(d)
+            l.record(APP, 'api.example.com')
+            self.assertEqual(l.exclusive(APP), ['api.example.com'])
+            l.record(None, 'cdn.api.example.com')  # a rule on api.example.com would now capture it
+            self.assertEqual(l.exclusive(APP), [])
+
+    def test_concurrent_saves_do_not_collide(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            l = self.learner(d)
+            for i in range(200):
+                l.record(APP, f'h{i}.example.com')
+            errors = []
+            def saver():
+                for _ in range(100):
+                    try:
+                        l.save()
+                    except Exception as error:  # collected for the assertion below
+                        errors.append(error)
+            threads = [threading.Thread(target=saver) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+
+    def test_old_observations_expire(self):
+        with tempfile.TemporaryDirectory() as d:
+            l = self.learner(d)
+            now = time.time()
+            l.record(APP, 'old.example.com', now - RETENTION_SECONDS - 1)
+            l.observe([conn('new.example.com', APP + '/Contents/MacOS/X')], M, {}, now)
+            self.assertEqual(l.exclusive(APP), ['new.example.com'])
+
+    def test_damaged_file_is_reported_not_hidden(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'learned.json').write_text('{broken')
+            l = self.learner(d)
+            self.assertIn('无法读取', l.load_error)
+            self.assertEqual(l.exclusive(APP), [])
+
+
+class RuleSourceTests(unittest.TestCase):
+    def test_declared_and_learned_domains_both_become_rules(self):
+        m = {'apps': [{**M['apps'][0], 'declaredDomains': ['chatgpt.com'], 'learnedDomains': ['chatgpt.com', 'auth.openai.com']}]}
+        self.assertEqual(service_domains(m), ['chatgpt.com', 'auth.openai.com'])
+        self.assertIn('DOMAIN-SUFFIX,auth.openai.com,GUARD_FIXED_V4', priority_rule_lines(m))
+
+    def test_activation_refresh_applies_learned_and_declared_domains(self):
+        f = fixtures.ConfigurationTests()
+        app = {**M['apps'][0], 'kind': 'app', 'bundleID': 'b', 'teamID': 'T', 'executable': APP + '/Contents/MacOS/X'}
+        bundle = c.build_bundle(f.manifest(), f.source(), f.node('Front'), f.node('Exit'), [app], '1.1.1.1', '8.8.8.8', {'tun': {'enable': True, 'device': 'utun9'}}, 'en0')
+        bundle['manifest'].update(originalConfig='/c.yaml', originalHash='h')
+        fresh = {**app, 'declaredDomains': ['chatgpt.com']}
+        with patch('configuration.inspect_app', return_value=fresh), patch('configuration.read_yaml', return_value=(f.source()['original'], 'h')), patch(
+            'configuration.inventory', return_value=[]
+        ):
+            self.assertTrue(c.refresh_bundle(bundle, {APP: ['auth.openai.com']}))
+            self.assertFalse(c.refresh_bundle(bundle, {APP: ['auth.openai.com']}))
+        saved = bundle['manifest']['apps'][0]
+        self.assertEqual((saved['declaredDomains'], saved['learnedDomains']), (['chatgpt.com'], ['auth.openai.com']))
+        self.assertEqual(bundle['overlay']['rules'][: len(priority_rule_lines(bundle['manifest']))], priority_rule_lines(bundle['manifest']))
+
+
+class DelegateEnforcementTests(unittest.TestCase):
+    def guard(self, conns, sockets):
+        from guard_service import Guard
+
+        g = Guard.__new__(Guard)
+        g.m = {**M, 'tun': 'utun9', 'expectedIP': '1.1.1.1'}
+        g.health = None
+        g.fw = Mock()
+        g.core = Mock()
+        g.core.poll.return_value = None
+        g.power_watch = Mock()
+        g.baseline_unchanged = Mock()
+        g.observed_delegate_host = Mock()
+        from protected_apps import priority_rule_api
+
+        rules = [{'type': t, 'payload': p, 'proxy': x} for t, p, x in priority_rule_api(g.m)]
+        api = lambda m, path, *a, **k: {'/rules': {'rules': rules}, '/configs': {'tun': {'enable': True, 'device': 'utun9'}}, '/proxies': {'proxies': {'GUARD_EXIT': {'dialer-proxy': 'GUARD_FRONT'}}}}[path]
+        self.patches = [
+            patch('guard_service.api', side_effect=api), patch('guard_service.connections', return_value=conns),
+            patch('guard_service.transition'), patch('guard_service.fence_rules', return_value='f'),
+            patch('guard_service.cmd', return_value=Mock(returncode=0, stdout='interface: utun9 \n')),
+            patch('delegates.delegate_sockets', return_value=sockets),
+        ]
+        return g
+
+    def run_check(self, g):
+        for p in self.patches:
+            p.start()
+        try:
+            return g.check_structure()
+        finally:
+            for p in self.patches:
+                p.stop()
+
+    def test_delegate_flow_off_fixed_path_trips_and_is_learned(self):
+        g = self.guard([conn('auth.openai.com', WEBKIT, port='7')], {('198.18.0.1', '7'): APP})
+        with self.assertRaisesRegex(RuntimeError, 'com.apple.WebKit.Networking 连接 auth.openai.com 未走固定链路'):
+            self.run_check(g)
+        g.observed_delegate_host.assert_called_once_with(APP, 'auth.openai.com')
+
+    def test_delegate_flow_on_fixed_path_passes(self):
+        g = self.guard([conn('auth.openai.com', WEBKIT, port='7', chains=('GUARD_FIXED_V4', 'GUARD_EXIT'))], {('198.18.0.1', '7'): APP})
+        self.run_check(g)
+        g.observed_delegate_host.assert_not_called()
+
+    def test_other_apps_using_the_same_system_component_are_untouched(self):
+        g = self.guard([conn('www.apple.com', WEBKIT, port='9')], {('198.18.0.1', '7'): APP})
+        self.run_check(g)
+
+
+class LearningScheduleTests(unittest.TestCase):
+    def resident(self, phase):
+        from resident import Resident
+
+        r = Resident.__new__(Resident)
+        r.state = {'phase': phase}
+        r.m = M
+        r.learner = Mock()
+        r.learn_job = None
+        r.last_learn = 0.0
+        r.pool = Mock()
+        return r
+
+    def test_learning_runs_while_paused_or_guarded_only(self):
+        for phase, expected in (('PAUSED', True), ('GUARDED', True), ('BLOCKED', False), ('ORDINARY_LOCKED', False)):
+            with self.subTest(phase=phase):
+                r = self.resident(phase)
+                with patch('resident.continuous', return_value=100.0):
+                    r.poll_domain_learning()
+                self.assertEqual(r.pool.submit.called, expected)
+
+    def test_learning_failure_is_reported_and_cleared(self):
+        r = self.resident('PAUSED')
+        job = Mock()
+        job.done.return_value = True
+        job.exception.return_value = OSError('controller unavailable')
+        r.learn_job = job
+        with patch('resident.continuous', return_value=1.0):
+            r.poll_domain_learning()
+        self.assertIn('controller unavailable', r.state['learningError'])
+        job.exception.return_value = None
+        r.learn_job = job
+        with patch('resident.continuous', return_value=2.0):
+            r.poll_domain_learning()
+        self.assertNotIn('learningError', r.state)
+
+
+
+class DeploymentListTests(unittest.TestCase):
+    def test_every_daemon_module_is_deployed(self):
+        import build
+
+        daemon = Path(__file__).resolve().parent.parent / 'daemon'
+        # preflight.py runs as the user from the source tree or the app bundle, never in the root daemon.
+        self.assertEqual({p.name for p in daemon.glob('*.py')} - {'preflight.py'}, set(build.PRODUCTION_MODULES))
+        self.assertNotIn('preflight.py', build.PRODUCTION_MODULES)
+
+
+if __name__ == '__main__':
+    unittest.main()

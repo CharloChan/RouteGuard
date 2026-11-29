@@ -1,0 +1,7 @@
+.DS_Store
+__pycache__/
+*.pyc
+dist/
+*.tmp
+*.log
+會話紀錄.txt
