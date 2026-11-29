@@ -1,4 +1,4 @@
-"""Revision 48: before a start (paused, at the start, upgrade review) the saved configuration follows
+"""Before a start (paused, at the start, upgrade review) the saved configuration follows
 the current Clash config while the selected nodes are unchanged. While protecting, the main config
 of this start stays pinned and any change is a fault. Per-start credentials never reach the file."""
 import copy

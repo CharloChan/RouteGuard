@@ -1,4 +1,4 @@
-"""Revision 43: a slow tool is looked at again before it trips protection, a failed DNS lookup
+"""A slow tool is looked at again before it trips protection, a failed DNS lookup
 follows the exit probe rule instead of tripping on its own,
 and a fault records only the check that failed this time, in one readable line."""
 import subprocess
@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 
 from health import CheckFailure, Health, describe
 from launch_gate import FILEINFO_BATCH, LaunchGate
-import test_phase2_refactor
+import test_probing
 
 
 class DescribeTests(unittest.TestCase):
@@ -90,7 +90,9 @@ class DNSFollowsExitRuleTests(unittest.TestCase):
     WRONG = [{'service': 'ipify', 'ip': '9.9.9.9', 'code': 0}, {'service': 'aws', 'ip': None, 'code': 28}]
 
     def resident(self):
-        fixture = test_phase2_refactor.ResidentPhase2Tests('test_tiered_tick_skips_structure_check_between_intervals_and_wakes_on_network_event')
+        fixture = test_probing.ResidentProbeTierTests('test_tiered_tick_skips_structure_check_between_intervals_and_wakes_on_network_event')
+        # The borrowed fixture's cleanups (temporary BASE / RUN) run with this test's.
+        self.addCleanup(fixture.doCleanups)
         return fixture._resident()
 
     def probing(self, *rounds):

@@ -1,4 +1,4 @@
-"""Regression tests for Phase 3 daily product features:
+"""Daily features:
 - Named route presets (save, overwrite by name, max limit, delete, no secrets)
 - Optional idle auto-exit (HIDIdleTime + awake-time baseline excluding sleep)
 - Manual immediate recheck while GUARDED
@@ -17,7 +17,7 @@ from health import CheckFailure, Health
 from support import make_resident
 
 
-class Phase3FeatureTests(unittest.TestCase):
+class DailyFeatureTests(unittest.TestCase):
     def _resident(self, phase='PAUSED'):
         r = make_resident(self)
         r.m = {

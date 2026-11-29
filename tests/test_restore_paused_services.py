@@ -21,7 +21,7 @@ class RestoreTests(unittest.TestCase):
    p=Path(d);(p/'recovery.json').write_text('{"pfReleased":true,"originalConfigRestored":true}');(p/'configuration.json').write_text('preserved')
    before={x.name:x.read_bytes() for x in p.iterdir()};validate_recovered(p)
    self.assertEqual(before,{x.name:x.read_bytes() for x in p.iterdir()})
- def test_only_reviewed_resident_jobs_no_legacy_test_runner(self):
+ def test_only_the_two_resident_jobs(self):
   power,resident=[definition(x) for x in LABELS]
   self.assertTrue(power['ProgramArguments'][0].endswith('/SleepFence'))
   self.assertEqual(resident['ProgramArguments'][:2],['/usr/bin/python3','-I']);self.assertTrue(resident['ProgramArguments'][2].endswith('/resident.py'))

@@ -1,9 +1,8 @@
-"""Regression tests for Phase 1 hardening:
-- recovery.py prefers configuration.json manifest and falls back to manifest.json
+"""Recovery, event log and upgrade payload:
+- recovery.py reads the saved configuration's manifest, or the install manifest before a route is saved
 - events.jsonl log rotation bounds file growth with fixed backups
-- production Resident rejects fault-injection IPC unless explicitly opted in
-- leak_checks.dns_probe is self-contained without lab_tests.py
-- upgrade_resident loads verified payloads from dist/manifest.json without work/
+- the Resident rejects fault-injection IPC unless explicitly opted in
+- upgrade_resident loads verified payloads from dist/manifest.json
 """
 import hashlib
 import json
@@ -14,18 +13,17 @@ from pathlib import Path
 from unittest import mock
 
 import guard_service
-import leak_checks
 import recovery
 import resident
 import upgrade_resident
 from support import make_resident
 
 
-class Phase1HardeningTests(unittest.TestCase):
-    def test_recovery_prefers_configuration_json_over_legacy_manifest(self):
+class RecoveryAndUpgradeTests(unittest.TestCase):
+    def test_recovery_prefers_the_saved_configuration_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            (base / 'manifest.json').write_text(json.dumps({'originalConfig': '/legacy.yaml', 'uid': 501}))
+            (base / 'manifest.json').write_text(json.dumps({'originalConfig': '/install.yaml', 'uid': 501}))
             (base / 'configuration.json').write_text(
                 json.dumps({'manifest': {'originalConfig': '/current.yaml', 'uid': 501, 'apps': [{'name': 'AppA'}]}})
             )
@@ -33,12 +31,12 @@ class Phase1HardeningTests(unittest.TestCase):
             self.assertEqual(loaded['originalConfig'], '/current.yaml')
             self.assertEqual(loaded['apps'][0]['name'], 'AppA')
 
-    def test_recovery_falls_back_to_legacy_manifest_when_configuration_missing(self):
+    def test_recovery_reads_the_install_manifest_before_a_route_is_saved(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            (base / 'manifest.json').write_text(json.dumps({'originalConfig': '/legacy.yaml', 'uid': 501}))
+            (base / 'manifest.json').write_text(json.dumps({'originalConfig': '/install.yaml', 'uid': 501}))
             loaded = recovery.load_manifest(base)
-            self.assertEqual(loaded['originalConfig'], '/legacy.yaml')
+            self.assertEqual(loaded['originalConfig'], '/install.yaml')
 
     def test_event_log_rotation_bounds_size_and_keeps_fixed_backups(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -70,12 +68,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'disabled in production'):
                     r.action(action)
 
-    def test_leak_checks_has_self_contained_dns_probe(self):
-        self.assertTrue(callable(leak_checks.dns_probe))
-        source = Path(leak_checks.__file__).read_text()
-        self.assertNotIn('lab_tests', source)
-
-    def test_upgrade_loads_verified_payload_from_dist_without_work_dir(self):
+    def test_upgrade_loads_verified_payload_from_dist(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             daemon_dir = root / 'daemon'

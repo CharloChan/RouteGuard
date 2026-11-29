@@ -1,11 +1,10 @@
-"""Comprehensive regression tests for Phase 2 refactoring:
+"""Probing:
 1. Native TLS DoH Resolver (no curl subprocess, keep-alive reuse, single stale-EOF recovery, no fresh retry, A-only)
 2. Isolated Chrome CDP probe validation & DNSWitness single-use latching
 3. NetworkWatcher event-driven notifications & fallback
 4. Tiered scheduling in Resident.tick() (no 0.25s check_structure storm!)
 5. Lock-free cached_status fast path
 6. A/B-tier fault handling (wrong IP -> immediate trip; timeout -> freeze-verify or strict)
-7. Persistent fault history (faults.jsonl) & legacy browser-* graceful release
 """
 import concurrent.futures
 import json
@@ -219,7 +218,7 @@ class NetworkWatcherTests(unittest.TestCase):
         self.assertFalse(nw.consume_change())
 
 
-class ResidentPhase2Tests(unittest.TestCase):
+class ResidentProbeTierTests(unittest.TestCase):
     def _resident(self):
         r = make_resident(self)
         r.m = {

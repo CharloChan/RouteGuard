@@ -1,4 +1,4 @@
-"""Revision 47: a Chrome self-check that only did not finish is run once more; evidence fails at once.
+"""A Chrome self-check that only did not finish is run once more; evidence fails at once.
 Startup and script have separate budgets, and closing the proxy never waits for a stalled lookup."""
 import os
 import socket

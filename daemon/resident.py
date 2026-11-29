@@ -79,9 +79,8 @@ EXIT_PROBE_INTERVAL = 15.0
 EXIT_PROBE_HUNG_AFTER = 45.0
 # Declared upper bounds for long synchronous steps, during which the lease stays fresh.
 # Each is the sum of the step's own bounded timeouts with margin; past it SleepFence acts.
-# Since revision 47 arm and recheck may run the Chrome self-check twice (one attempt: start 15 s,
-# CDP list 4 s, script 10 s, teardown 4 s), while closing its proxy no longer waits for a stalled
-# lookup (up to ~20 s before); each bound therefore grows by 30 s.
+# Arm and recheck include up to two Chrome self-check attempts (each: start 15 s, CDP list 4 s,
+# script 10 s, teardown 4 s).
 VERIFY_LEASE_BUDGET = 90.0
 RECHECK_LEASE_BUDGET = 150.0
 ARM_LEASE_BUDGET = 180.0
