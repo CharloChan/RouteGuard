@@ -130,6 +130,7 @@ class CoreProcessWatcher:
             return False
         self._stop.clear()
         self.exited.clear()
+        kq = r_fd = w_fd = None
         try:
             kq = select.kqueue()
             r_fd, w_fd = os.pipe()
@@ -148,10 +149,12 @@ class CoreProcessWatcher:
             ]
             kq.control(events, 0, 0)
         except OSError:
-            try:
+            # The process may already be gone (ESRCH): release everything opened for it.
+            if kq is not None:
                 kq.close()
-            except Exception:
-                pass
+            for fd in (r_fd, w_fd):
+                if fd is not None:
+                    os.close(fd)
             return False
 
         self.pid = int(pid)

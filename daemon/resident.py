@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import re
+import resource
 import secrets
 import signal
 import subprocess
@@ -61,7 +62,7 @@ from guardlib import (
     stop_protected_apps,
 )
 from health import CheckFailure, Health, describe
-from ipv4_gateway import Gateway
+from ipv4_gateway import DEFAULT_MAX_CONNECTIONS, Gateway
 from launch_gate import LaunchGate
 from leak_checks import probes
 from lifecycle import ALLOWED_COOLDOWN_SECONDS, COOLDOWN_SECONDS, Cooldown
@@ -143,6 +144,22 @@ def read_hid_idle_seconds():
         return None
     match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
     return int(match.group(1)) / 1e9 if match else None
+
+
+# launchd starts daemons with a soft limit of 256 open files. Each gateway tunnel holds two (the app
+# side and the upstream), so protected apps with many idle keep-alive connections ran the daemon out
+# of descriptors; every check then failed with EMFILE and protection tripped. The limit covers both
+# gateways (exit probes, protected apps) at capacity, plus room for checks, pipes and the control socket.
+FD_LIMIT = 2 * DEFAULT_MAX_CONNECTIONS * 2 + 1024
+
+
+def raise_fd_limit(limit=FD_LIMIT):
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft >= limit:
+        return
+    if hard != resource.RLIM_INFINITY and hard < limit:
+        raise RuntimeError(f'open-file limit {hard} is below the {limit} the gateways need')
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
 
 
 class Resident(Guard):
@@ -1769,6 +1786,7 @@ if __name__ == '__main__':
         from boot_runtime import prepare_runtime
 
         os.umask(0o077)
+        raise_fd_limit()
         prepare_runtime()
         Resident().serve()
     else:
