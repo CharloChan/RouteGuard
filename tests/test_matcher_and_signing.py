@@ -32,10 +32,6 @@ class MatcherTests(unittest.TestCase):
         m2 = {**M, 'apps': M['apps'] + [{'path': '/Applications/Y.app', 'name': 'Y', 'matchPrefix': '/Applications/Y.app/Contents/'}]}
         self.assertEqual(pa.owning_app('/Applications/Y.app/Contents/MacOS/Y', m2), '/Applications/Y.app')
 
-    def test_legacy_manifest_without_apps_protects_chrome(self):
-        self.assertEqual(pa.owning_app(pa.CHROME + 'MacOS/Google Chrome', {}), pa.CHROME)
-        self.assertIsNone(pa.owning_app('/usr/bin/git', {}))
-
 
 class SigningIdentityTests(unittest.TestCase):
     def test_stable_identity_used_when_present_else_adhoc(self):

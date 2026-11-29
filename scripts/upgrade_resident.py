@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import plistlib
-import shutil
 import stat
 import sys
 import time
@@ -21,16 +20,6 @@ sys.path.insert(0, str(DAEMON_DIR))
 
 from guard_service import request
 from guardlib import ANCHOR, BASE, LABEL, PF, RUN, cmd, continuous
-
-LEGACY_LAB_FILES = (
-    'lab_tests.py',
-    'stability_tests.py',
-    'integration_tests.py',
-    'dhcp_acceptance.py',
-    'browser_guard.py',
-    'browser_proxy.py',
-    'browser_native.py',
-)
 
 
 def launchd_definition(label):
@@ -77,6 +66,8 @@ def review_paused_sources(m):
     # Paused: each start follows the current Clash config, so only the selected nodes decide.
     from configuration import selected_nodes_unchanged
 
+    if not m.get('frontNodeID'):
+        return {'valid': True, 'unconfigured': True}
     try:
         selected_nodes_unchanged(m)
     except ValueError as error:
@@ -133,27 +124,14 @@ def main():
     configuration_review = review_paused_sources(m)
     print(
         '仅更新程序；已保存配置未改写。'
-        + ('原配置校验通过。' if configuration_review['valid'] else '线路配置已变化，更新后请在应用重新检查并保存后再启用。'),
+        + ('尚未设定线路。' if configuration_review.get('unconfigured')
+           else '原配置校验通过。' if configuration_review['valid']
+           else '线路配置已变化，更新后请在应用重新检查并保存后再启用。'),
         flush=True,
     )
 
     cmd(['/bin/launchctl', 'bootout', 'system/' + LABEL], timeout=10, check=False)
     cmd(['/bin/launchctl', 'bootout', 'system/' + LABEL + '.power'], timeout=10, check=False)
-
-    for legacy in LEGACY_LAB_FILES:
-        (BASE / legacy).unlink(missing_ok=True)
-
-    # Clean up obsolete Chrome Native Messaging host files from pre-isolated-cdp versions if owned by RouteGuard.
-    legacy_public = Path('/Library/Application Support/LocalRouteGuardBrowser')
-    legacy_manifest = Path('/Library/Google/Chrome/NativeMessagingHosts/local.routeguard.browser.json')
-    if legacy_manifest.exists() and not legacy_manifest.is_symlink():
-        try:
-            if json.loads(legacy_manifest.read_text()).get('path') == str(legacy_public / 'browser_native.py'):
-                legacy_manifest.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
-    if legacy_public.exists() and not legacy_public.is_symlink():
-        shutil.rmtree(legacy_public, ignore_errors=True)
 
     for name, data in payload.items():
         target = BASE / (name + '.new')

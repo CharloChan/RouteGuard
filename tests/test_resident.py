@@ -32,10 +32,11 @@ class LifecycleTests(unittest.TestCase):
         g.denial_test.assert_called_once()
     def test_actual_mihomo_rule_format_and_disabled_rule(self):
         from leak_checks import priority_rules_ok
-        rules=[{'type':'AND','payload':r'((ProcessPathRegex,^/Applications/Google Chrome\.app/Contents/.*) && (Network,udp))','proxy':'REJECT'}, {'type':'ProcessPathRegex','payload':r'^/Applications/Google Chrome\.app/Contents/.*','proxy':'GUARD_FIXED_V4'}]
-        self.assertTrue(priority_rules_ok(rules))
-        rules[0]['extra']={'disabled':True};self.assertFalse(priority_rules_ok(rules))
-        rules[0]['extra']={};rules[1]['proxy']='DIRECT';self.assertFalse(priority_rules_ok(rules))
+        m={'apps':[{'path':'/Applications/Business App.app','name':'Business App'}]}
+        rules=[{'type':'AND','payload':r'((ProcessPathRegex,^/Applications/Business App\.app/Contents/.*) && (Network,udp))','proxy':'REJECT'}, {'type':'ProcessPathRegex','payload':r'^/Applications/Business App\.app/Contents/.*','proxy':'GUARD_FIXED_V4'}]
+        self.assertTrue(priority_rules_ok(rules,m))
+        rules[0]['extra']={'disabled':True};self.assertFalse(priority_rules_ok(rules,m))
+        rules[0]['extra']={};rules[1]['proxy']='DIRECT';self.assertFalse(priority_rules_ok(rules,m))
     def test_confirmed_denied_launch_keeps_existing_deadline(self):
         g=Resident.__new__(Resident);g.startup_browser_verified=False;g.browser_release=None;g.m={};g.config_job=None;g.inventory_job=None;g.config_generation=0;g.cooldown=Cooldown(190);g.fw=Mock();g.gate=Mock();g.gatecheck=Mock();g.emit=Mock();g.trip=Mock()
         g.gate.confirm_denied_processes.return_value={10:{'decision':'DENY'}}

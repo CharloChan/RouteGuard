@@ -2,8 +2,8 @@ import Foundation
 import IOKit
 import IOKit.pwr_mgt
 
-let base = "/Library/Application Support/LocalRouteGuardLab"
-let run = "/var/run/local.routeguard.lab"
+let base = "/Library/Application Support/LocalRouteGuard"
+let run = "/var/run/local.routeguard"
 var rootPort: io_connect_t = 0
 var notifier: io_object_t = 0
 var port: IONotificationPortRef?
@@ -25,7 +25,7 @@ func blockBeforeSleep(_ reason: String = "sleep") -> Bool {
     defer { flock(fd, LOCK_UN); close(fd) }
     if !FileManager.default.fileExists(atPath: base + "/fence-active") { return true }
     var success = true
-    for args in [["-a", "com.apple/000.local.routeguard.lab", "-f", base + "/block.pf"], ["-F", "states"]] {
+    for args in [["-a", "com.apple/000.local.routeguard", "-f", base + "/block.pf"], ["-F", "states"]] {
         let task = Process(); task.executableURL = URL(fileURLWithPath: "/sbin/pfctl"); task.arguments = args
         task.standardOutput = FileHandle.nullDevice; task.standardError = FileHandle.nullDevice
         do { try task.run(); task.waitUntilExit(); if task.terminationStatus != 0 { success = false } } catch { success = false }

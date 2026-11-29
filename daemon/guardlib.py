@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 import ctypes,fcntl,hashlib,http.client,ipaddress,json,os,re,socket,stat,subprocess,time
 from pathlib import Path
-BASE=Path('/Library/Application Support/LocalRouteGuardLab')
-RUN=Path('/var/run/local.routeguard.lab')
-ANCHOR='com.apple/000.local.routeguard.lab'
+BASE=Path('/Library/Application Support/LocalRouteGuard')
+RUN=Path('/var/run/local.routeguard')
+ANCHOR='com.apple/000.local.routeguard'
 PF='/sbin/pfctl'
 BLOCK=(
     'pass out quick on ! lo0 inet proto tcp user 0 flags any keep state label "GUARD_UID0_OUT"\n'
@@ -11,7 +11,7 @@ BLOCK=(
     'block drop quick on ! lo0 all label "GUARD_BLOCK"\n'
 )
 CHROME='/Applications/Google Chrome.app/Contents/'
-LABEL='local.routeguard.lab'
+LABEL='local.routeguard'
 
 class PowerInterruption(RuntimeError):
     """A trusted power interlock, kept distinct from a failed health check."""
@@ -401,8 +401,6 @@ class Firewall:
         self.preflight();cmd([PF,'-n','-a',ANCHOR,'-f','-'],rules)
         boot=boot_session()
         owner=json.loads(self.state.read_text()) if self.state.exists() else None
-        if owner is not None and 'bootSession' not in owner:
-            raise RuntimeError('legacy PF ownership requires pause before updating')
         if owner is None:
             if cmd([PF,'-a',ANCHOR,'-sr']).stdout.strip():raise RuntimeError('unowned anchor is not empty')
         enabled=bool(re.search(r'^Status:\s+Enabled',cmd([PF,'-s','info']).stdout,re.M))

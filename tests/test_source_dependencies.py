@@ -19,7 +19,6 @@ class SourceDependencyTests(unittest.TestCase):
         self.m.update(originalHash=source['hashes'][str(self.path)],sourceHashes=source['hashes'],frontNodeID=byname['Front']['id'],landingNodeID=byname['Other' if external else 'Exit']['id'])
     def test_unselected_cache_change_does_not_mutate_saved_baseline(self):
         before=copy.deepcopy(self.m);self.external[0]['password']='rotated';self.write()
-        self.assertFalse(c.verify_sources(self.m['sourceHashes']))
         report=c.validate_protection_sources(self.m)
         self.assertEqual(report['unrelatedCacheChanges'],['hk.yaml']);self.assertEqual(self.m,before)
         self.provider.unlink();self.assertTrue(c.validate_protection_sources(self.m)['selectedNodesMatch'])
@@ -48,9 +47,10 @@ class SourceDependencyTests(unittest.TestCase):
     def test_main_change_during_read_is_refused(self):
         source=c.read_source(self.m);source['hashes'][str(self.path)]='changed'
         with patch('configuration.read_source',return_value=source),self.assertRaisesRegex(ValueError,'读取期间'):c.validate_protection_sources(self.m)
-    def test_legacy_without_node_ids_keeps_full_file_guard(self):
-        self.m.pop('frontNodeID');self.external[0]['password']='changed';self.write()
-        with self.assertRaisesRegex(ValueError,'旧版'):c.validate_protection_sources(self.m)
+    def test_without_selected_nodes_is_refused_explicitly(self):
+        self.m.pop('frontNodeID')
+        with self.assertRaisesRegex(ValueError,'尚未设定线路'):c.validate_protection_sources(self.m)
+        with self.assertRaisesRegex(ValueError,'尚未设定线路'):c.selected_nodes_unchanged(self.m)
     def test_candidate_calls_real_probe_with_bound_gateway_and_trace(self):
         response=Mock(returncode=0,stdout='{"ip":"24.249.30.21"}\n__GUARD_METRICS__{"time_total":0.1}',stderr='')
         resolve=Mock(return_value='1.1.1.1')

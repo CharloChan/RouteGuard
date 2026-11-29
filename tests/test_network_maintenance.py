@@ -44,7 +44,7 @@ class NetworkMaintenanceTests(unittest.TestCase):
             fw=Firewall();fw.maintenance=self.policy;fw.state.write_text(json.dumps({'token':'123','bootSession':boot}))
             fw.preflight=Mock();fw.healthy=Mock(return_value=True)
             with patch('guardlib.boot_session',return_value=boot),patch('guardlib.cmd',return_value=Mock(stdout='Status: Enabled\ncanonical rules')) as run:fw.load(BLOCK)
-            install=next(c for c in run.call_args_list if c.args[0]==[PF,'-a','com.apple/000.local.routeguard.lab','-f','-'])
+            install=next(c for c in run.call_args_list if c.args[0]==[PF,'-a','com.apple/000.local.routeguard','-f','-'])
             self.assertEqual(install.args[1],dhcp_rules(self.policy)+BLOCK)
             self.assertEqual((Path(d)/'block.pf').read_text(),dhcp_rules(self.policy)+BLOCK)
             fw.healthy.assert_called_once_with(BLOCK)

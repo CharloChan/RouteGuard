@@ -23,11 +23,11 @@ class FakeMac:
         self.extensions = SANTA_LINE
         self.santa_answers = True
         self.tun = {'enable': True, 'device': 'utun1024'}
-        self.daemon = {'backendVersion': 2, 'phase': 'PAUSED'}
+        self.daemon = {'phase': 'PAUSED'}
         self.apps = self.root / 'Applications'
         for app, rel in (('Clash Verge.app', ''), ('Santa.app', 'Contents/MacOS/santactl'), ('Google Chrome.app', 'Contents/MacOS/Google Chrome')):
             self.make(self.apps / app / rel if rel else self.apps / app, executable=bool(rel))
-        self.plist = self.root / 'LaunchDaemons' / 'local.routeguard.lab.plist'
+        self.plist = self.root / 'LaunchDaemons' / 'local.routeguard.plist'
         self.make(self.plist)
 
     @staticmethod
@@ -128,7 +128,7 @@ class PreflightTests(unittest.TestCase):
         self.mac.daemon = None
         item = self.items()[1]['daemon']
         self.assertEqual((item['passed'], item['detail']), (False, '已安装但未响应'))
-        self.mac.daemon = {'backendVersion': 1}
+        self.mac.daemon = {'error': 'control request failed'}
         self.assertFalse(self.items()[1]['daemon']['passed'])
 
     def test_install_command_points_at_the_source_tree_quoted(self):
@@ -172,6 +172,13 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(preflight.DIAGNOSTIC_BROWSERS, chrome_probe.DIAGNOSTIC_BROWSERS)
         self.assertEqual(preflight.SERVICE_LABEL, guardlib.LABEL)
         self.assertEqual(preflight.CONTROL_SOCKET, guardlib.RUN / 'control.sock')
+
+    def test_app_expects_the_daemon_revision(self):
+        import re
+        import resident
+        swift = (Path(__file__).resolve().parent.parent / 'app' / 'LiveGuard.swift').read_text()
+        expected = re.search(r'static let backendRevision = (\d+)', swift)
+        self.assertEqual(int(expected.group(1)), resident.BACKEND_REVISION)
 
 
 if __name__ == '__main__':

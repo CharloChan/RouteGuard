@@ -11,7 +11,7 @@ import re
 import shlex
 from pathlib import Path
 
-from guardlib import CHROME, cmd
+from guardlib import cmd
 
 FORBIDDEN_BUNDLES = (
     'com.apple.',
@@ -28,7 +28,7 @@ FORBIDDEN_CLI_PREFIXES = (
     '/usr/sbin/',
     '/bin/',
     '/sbin/',
-    '/Library/Application Support/LocalRouteGuardLab/',
+    '/Library/Application Support/LocalRouteGuard/',
     '/Library/Application Support/clash-verge-service/',
     '/Applications/Santa.app/',
     '/Applications/Clash Verge.app/',
@@ -376,7 +376,7 @@ def _discover_companion_binaries(name: str, bundle_id: str, team_id: str, main_e
 
 def unmatched_companion_process(path: str, m) -> bool:
     """Fast runtime check catching newly-downloaded same-TeamID helper daemons inside a protected target's own data roots."""
-    if not path or not isinstance(m, dict) or 'apps' not in m:
+    if not path or not isinstance(m, dict):
         return False
     home = _home_for_manifest(m)
     if not home:
@@ -419,8 +419,6 @@ def _target_patterns(a):
 
 
 def roots(m):
-    if 'apps' not in m:
-        return [CHROME]
     out = []
     for a in m['apps']:
         for value, _ in _target_patterns(a):
@@ -430,8 +428,6 @@ def roots(m):
 
 
 def matches(path, m):
-    if 'apps' not in m:
-        return path.startswith(CHROME)
     for a in m['apps']:
         for value, is_prefix in _target_patterns(a):
             if is_prefix:
@@ -487,9 +483,6 @@ def owning_app(path, m):
     """The protected app (its saved path) that a process path belongs to, or None."""
     if not path or not isinstance(m, dict):
         return None
-    if 'apps' not in m:
-        # Legacy manifests before app selection protected Chrome only.
-        return CHROME if path.startswith(CHROME) else None
     key = id(m.get('apps'))
     matcher = _MATCHERS.get(key)
     if matcher is None or matcher.apps_ref is not m.get('apps'):
@@ -500,8 +493,6 @@ def owning_app(path, m):
 
 
 def regexes(m):
-    if 'apps' not in m:
-        return ['^' + re.escape(CHROME).replace(r'\ ', ' ') + '.*']
     out = []
     for a in m['apps']:
         for value, is_prefix in _target_patterns(a):

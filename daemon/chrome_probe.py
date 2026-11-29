@@ -5,7 +5,6 @@ Design invariants:
 - Launches a fresh headless Chrome instance with an ephemeral --user-data-dir as the
   configured local user (never root), leaving daily Chrome profiles, tabs, extensions,
   and proxy settings completely untouched.
-- Zero manual extension installation or pairing required.
 - Uses a single-use loopback DiagnosticProxy that ONLY accepts the active DNS nonce
   and forwards it over native TLS DoH through the fixed sidecar chain (zero curl forks,
   zero general-purpose HTTP forwarding).

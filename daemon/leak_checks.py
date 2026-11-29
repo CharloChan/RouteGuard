@@ -199,10 +199,10 @@ def probes(m):
     }
 
 
-def priority_rules_ok(rules, m=None):
+def priority_rules_ok(rules, m):
     from protected_apps import priority_rule_api
 
-    expected = priority_rule_api(m or {})
+    expected = priority_rule_api(m)
     return len(rules) >= len(expected) and all(
         (r.get('type'), r.get('payload'), r.get('proxy')) == e
         and not r.get('extra', {}).get('disabled', False)

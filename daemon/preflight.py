@@ -29,9 +29,9 @@ DIAGNOSTIC_BROWSERS = (
     ('com.brave.Browser', 'Brave Browser', 'Brave Browser.app', 'Contents/MacOS/Brave Browser'),
     ('com.microsoft.edgemac', 'Microsoft Edge', 'Microsoft Edge.app', 'Contents/MacOS/Microsoft Edge'),
 )
-SERVICE_LABEL = 'local.routeguard.lab'
+SERVICE_LABEL = 'local.routeguard'
 SERVICE_PLIST = Path('/Library/LaunchDaemons') / (SERVICE_LABEL + '.plist')
-CONTROL_SOCKET = Path('/var/run/local.routeguard.lab/control.sock')
+CONTROL_SOCKET = Path('/var/run/local.routeguard/control.sock')
 # The app bundle carries this file (written by scripts/build.py) to find the source tree it was built
 # from; inside the source tree the script sits in daemon/.
 SOURCE_ROOT_FILE = Path(__file__).with_name('source-root')
@@ -179,7 +179,7 @@ def check_daemon():
     if not SERVICE_PLIST.is_file():
         return item('daemon', '安装后台保护服务', reason, False, '尚未安装', **action)
     try:
-        ok = _control_status(CONTROL_SOCKET).get('backendVersion') == 2
+        ok = 'phase' in _control_status(CONTROL_SOCKET)
     except (OSError, ValueError):
         ok = False
     return item('daemon', '安装后台保护服务', reason, ok, '已安装' if ok else '已安装但未响应', **({} if ok else action))

@@ -26,19 +26,19 @@ actor TestSender {
             for _ in 0..<200 { if !store.busy { return }; try await Task.sleep(nanoseconds: 10_000_000) }
             fatalError("operation did not settle")
         }
-        let json = #"{"phase":"PAUSED","backendVersion":2,"recoveryRevision":15,"configurationSupported":true,"configurationRevision":"v1","healthSupported":true,"cooldownSeconds":15,"capabilities":{"protectedBundleIDs":[],"applicationSelection":"signed-bundles","diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16,"browserPairingRequired":true,"remoteReceiptVerified":false},"browser":{"paired":true,"active":false,"connected":false,"pending":false,"coverage":"local only","scope":"paired"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
+        let json = #"{"phase":"PAUSED","recoveryRevision":48,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
         let base = try JSONDecoder().decode(LiveSnapshot.self, from: Data(json.utf8))
         let s = LiveStore(autoRefresh: false); s.receive(base)
-        check(s.dailyReady && s.canArm && s.canProbe, "paired closed Chrome can start")
-        check(s.browserConnectionLabel == "已配对 · 待启动", "closed is not disconnected fault")
-        s.snapshot?.browser?.paired = false
-        check(!s.canArm && s.startBlockReason != nil, "first pairing required")
+        check(s.dailyReady && s.canArm && s.canProbe, "installed closed Chrome can start")
+        check(s.browserConnectionLabel == "独立 Chrome · 就绪", "closed Chrome is ready, not a fault")
+        s.snapshot?.browser?.chromeAvailable = false
+        check(!s.canArm && s.startBlockReason == "未找到 Google Chrome，无法执行独立自检", "Chrome is required for the self-check")
         s.receive(base); s.snapshot?.startBlocked = "所选前置或落地节点已变化或不可用，请重新检查线路"
         check(!s.canArm && s.startBlockReason == "所选前置或落地节点已变化或不可用，请重新检查线路", "changed node blocks the start before pressing it")
-        s.receive(base); s.snapshot?.capabilities = nil
-        check(!s.canArm && !s.configurable && s.title == "后台待更新", "no invented capability")
+        s.receive(base); s.snapshot?.recoveryRevision = LiveStore.backendRevision - 1
+        check(!s.canArm && !s.configurable && s.title == "后台待更新", "a backend of another revision is not used")
         s.snapshot?.phase = "COOLDOWN"
-        check(s.canPause && s.title == "网络已阻断", "older backend still allows safe pause")
+        check(s.canPause && s.title == "网络已阻断", "a backend of another revision still allows safe pause")
         s.receive(base); s.snapshot?.protectedApps?[0].bundleID = "com.google.Chrome"
         check(!s.canArm, "unsupported saved app cannot start")
         s.receive(base); s.draft.apps.insert("/Other.app")
@@ -120,19 +120,15 @@ actor TestSender {
         let broken = LiveStore(autoRefresh: false, send: { try await es.call($0, $1) }, browserOpener: { try eo.open($0) })
         broken.receive(base); broken.perform("arm"); try await settled(broken); await broken.refresh()
         check(eo.count == 0 && broken.connected && broken.error.isEmpty && broken.networkStatus == "应用联网已阻断", "UI never duplicates the daemon browser entry launch")
-        s.receive(base); s.snapshot?.phase = "GUARDED"; s.snapshot?.browser?.completed = true; s.snapshot?.browser?.active = false; s.snapshot?.browser?.connected = false; s.snapshot?.browser?.checkedAt = 1
+        s.receive(base); s.snapshot?.phase = "GUARDED"; s.snapshot?.browser?.completed = true; s.snapshot?.browser?.active = false; s.snapshot?.browser?.checkedAt = 1
         check(s.browserConnectionLabel == "本轮启动自检通过", "closed Chrome does not invalidate activation evidence")
         check(s.appStatus == "已验证配置可联网", "business access uses completed activation proof")
-        s.snapshot?.browser?.releasing = true; s.snapshot?.phase = "BROWSER_CHECKING"
-        check(s.title == "正在恢复 Chrome", "release handshake is visible")
 
-        // Phase 2 & 3 UI contracts: isolated-cdp, presets, idle exit, manual recheck
+        // Presets, idle exit, manual recheck
         var p3 = base
-        p3.browser?.mode = "isolated-cdp"; p3.browser?.paired = true; p3.capabilities?.browserPairingRequired = false
         p3.idleExitMinutes = 20
         p3.presets = [RoutePreset(id: "p1", name: "主力美西", frontID: "f", landingID: "l", chain: ["Front", "Exit"], expectedIP: "24.249.30.21", apps: ["/Applications/Business.app"], savedAt: 1)]
         s.receive(p3)
-        check(s.browserConnectionLabel == "独立 Chrome · 免配对", "isolated CDP mode shows zero-pairing label")
         s.applyPreset(p3.presets![0])
         check(s.draft.frontID == "f" && s.draft.landingID == "l" && s.draft.apps == Set(["/Applications/Business.app"]), "applying preset loads draft for fresh egress check")
         let ps = TestSender([p3, p3]); let po = TestOpener()
@@ -144,14 +140,13 @@ actor TestSender {
 
         // UID-lock + native CLI + same-developer sibling pairing hints
         var p4 = p3
-        p4.capabilities?.applicationSelection = "signed-bundles-and-cli"
         let claudeApp = ProtectedApplication(kind: "app", path: "/Applications/Claude.app", name: "Claude", bundleID: "com.anthropic.claudefordesktop", teamID: "Q6L2SF6YDW", executable: "/Applications/Claude.app/Contents/MacOS/Claude", matchPrefix: nil, eligible: true, reason: "")
         let claudeCLI = ProtectedApplication(kind: "cli", path: "/Users/alice/.local/bin/claude", name: "claude", bundleID: "com.anthropic.claude-code", teamID: "Q6L2SF6YDW", executable: "/Users/alice/.local/share/claude/versions/2.1.330", matchPrefix: "/Users/alice/.local/share/claude/versions/", eligible: true, reason: "")
         p4.protectedApps = [claudeApp]
         p4.catalog = ConfigurationCatalog(revision: "r2", nodes: base.catalog!.nodes, apps: [claudeApp, claudeCLI], warnings: [], ruleCount: 401)
         let cliStore = LiveStore(autoRefresh: false)
         cliStore.receive(p4)
-        check(cliStore.dailyReady && cliStore.supports(claudeCLI) && claudeCLI.isCLI, "signed-bundles-and-cli capability supports native CLI targets")
+        check(cliStore.dailyReady && cliStore.supports(claudeCLI) && claudeCLI.isCLI, "native CLI targets are supported")
         check(cliStore.suggestedSiblingTargets.map(\.path) == [claudeCLI.path], "selecting desktop app suggests same-TeamID CLI sibling")
         cliStore.draft.apps.insert(claudeCLI.path)
         check(cliStore.suggestedSiblingTargets.isEmpty, "once sibling is selected, pairing hint disappears")

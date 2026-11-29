@@ -109,13 +109,8 @@ def diagnostic_browser_bundle_id(m=None):
 
 def daily_capabilities(m=None):
     return {
-        'protectedBundleIDs': [],
-        'applicationSelection': 'signed-bundles-and-cli',
         'diagnosticBrowserBundleID': diagnostic_browser_bundle_id(m),
         'maxApplications': 16,
-        'browserCheckMode': 'isolated-cdp',
-        'browserPairingRequired': False,
-        'remoteReceiptVerified': False,
     }
 
 def validate_daily_apps(apps, m=None):
@@ -132,8 +127,6 @@ def public_catalog(m):
         if app.get('bundleID')==diag_id:app.update(eligible=False,reason='独立检测组件，不加入业务退出名单')
     return {'revision':source['revision'],'nodes':[{k:v for k,v in x.items() if k!='private'} for x in source['nodes']],
             'apps':apps,'warnings':source['warnings'],'ruleCount':len(source['original'].get('rules',[]))}
-def verify_sources(hashes):
-    return all(Path(p).is_file() and hashlib.sha256(Path(p).read_bytes()).hexdigest()==h for p,h in hashes.items())
 def validate_protection_sources(m):
     """While protecting: pin the main config of this start and the selected node identities,
     not unrelated caches. Any main config change is a fault; before a start, refresh_bundle
@@ -146,10 +139,6 @@ def validate_protection_sources(m):
     original=Path(m['originalConfig'])
     if not original.is_file() or hashlib.sha256(original.read_bytes()).hexdigest()!=m['originalHash']:
         raise ValueError('Clash 主配置或规则已变化，请暂停后重新检查配置')
-    ids=[m.get('frontNodeID'),m.get('landingNodeID')]
-    if not all(ids):
-        if not verify_sources(m.get('sourceHashes',{})):raise ValueError('旧版订阅基准已变化，请重新选择并检查线路')
-        return {'mainConfigMatches':True,'selectedNodesMatch':True,'scope':'legacy-exact-files'}
     source=read_source(m)
     if source['hashes'].get(str(original))!=m['originalHash']:
         raise ValueError('读取期间 Clash 主配置发生变化，未接受新基准')
@@ -160,16 +149,14 @@ def validate_protection_sources(m):
 def selected_nodes_unchanged(m):
     """Before a start: the selected nodes, which fix the chain and the confirmed exit, are still in
     the current config unchanged. The user's rules, groups and DNS may have changed. Returns the
-    current source hashes. Saved configurations without node identities keep the whole-file check."""
-    if not all((m.get('frontNodeID'),m.get('landingNodeID'))):
-        validate_protection_sources(m)
-        return dict(m.get('sourceHashes',{}))
+    current source hashes."""
     source=read_source(m)
     check_selected_nodes(m,source)
     return source['hashes']
 
 def check_selected_nodes(m,source):
     ids=[m.get('frontNodeID'),m.get('landingNodeID')]
+    if not all(ids):raise ValueError('尚未设定线路')
     for role,ident in zip(('front','landing'),ids):
         nodes=[n for n in source['nodes'] if n['id']==ident]
         if len(nodes)!=1 or supported(nodes[0]['private'],role):
@@ -228,10 +215,6 @@ class SourceValidationCache:
                             exists = False
                         if exists:
                             watches.append((runtime/raw,runtime))
-            # Legacy full-file checks may have additional saved inputs.
-            for saved in m.get('sourceHashes',{}):
-                item=(Path(saved),None)
-                if not any(str(w[0])==saved for w in watches):watches.append(item)
             self.manifest_key=key;self.watches=watches;self.signature=None;self.report=None
         before=self.fingerprint(self.watches)
         if self.report is not None and before==self.signature:return copy.deepcopy(self.report)

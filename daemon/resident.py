@@ -217,7 +217,6 @@ class Resident(Guard):
 
         super().__init__()
         self.state.update(
-            backendVersion=2,
             automaticRestoreEnabled=True,
             coverage='UID 物理锁 / Clash 原订阅分流保留 / 固定双跳 / 独立隔离 Chrome 自检 / 普通用户直连探针；远端权威 DNS、STUN 收包未覆盖',
         )
@@ -427,7 +426,6 @@ class Resident(Guard):
     def status(self):
         return {
             **super().status(),
-            'backendVersion': 2,
             'recoveryRevision': BACKEND_REVISION,
             'capabilities': daily_capabilities(self.m),
             'browser': self.browser_status(),
@@ -437,8 +435,7 @@ class Resident(Guard):
             'connectivityHistory': self.connectivity.history,
             'cooldownRemaining': self.cooldown.remaining(continuous()),
             'cooldownDeadline': self.cooldown.deadline,
-            'configurationSupported': True,
-            'configurationRevision': self.m.get('configurationRevision', 'legacy'),
+            'configurationRevision': self.m.get('configurationRevision'),
             'protectedApps': self.m.get('apps', []),
             'frontNodeID': self.m.get('frontNodeID'),
             'landingNodeID': self.m.get('landingNodeID'),
@@ -451,8 +448,6 @@ class Resident(Guard):
             'keepAwake': bool(getattr(self, 'keep_awake', False)),
             'presets': list(getattr(self, 'presets', [])),
             'faultHistoryCount': len(getattr(self, 'fault_history', [])),
-            'healthSupported': True,
-            'healthRevision': 2,
             'checks': self.health.export(self.state['phase']),
             'lastFault': self.health.fault,
             'frontEndpoint': f"{self.m['frontIP']}:{self.m['frontPort']}" if self.m.get('frontIP') else None,
@@ -470,15 +465,10 @@ class Resident(Guard):
         return {
             'active': active,
             'generation': self.browser_generation,
-            'paired': chrome_available(home=self.m.get('home')),
-            'connected': active,
-            'pending': active,
+            'chromeAvailable': chrome_available(home=self.m.get('home')),
             'checkedAt': (self.browser_last_evidence or {}).get('checkedAt'),
-            'mode': 'isolated-cdp',
             'completed': self.startup_browser_verified,
-            'releasing': False,
-            'httpsOnly': False,
-            'scope': '启用与唤醒时拉起独立临时 Chrome 自检；不改动日常 Chrome，无需扩展配对',
+            'scope': '启用与唤醒时拉起独立临时 Chrome 自检；不改动日常 Chrome',
             'coverage': '独立隔离 Chrome 本机 DNS 路径、ICE 正向对照与候选地址；未验证远端权威 DNS / STUN 收包',
         }
 
@@ -582,7 +572,7 @@ class Resident(Guard):
             reason='正在运行独立隔离 Chrome WebRTC 与 DNS 自检',
         )
         self.health.record('browser', 'pending', '独立临时 Chrome 正在执行 WebRTC 与 DNS 自检')
-        self.emit('BROWSER_RESTRICTED_CHECK_STARTED', mode='isolated-cdp', generation=self.browser_generation)
+        self.emit('BROWSER_RESTRICTED_CHECK_STARTED', generation=self.browser_generation)
 
         # Same rule as the exit probe: a run that only did not finish is run once more; any
         # evidence (external candidate, wrong DNS answer) fails at once. Targets stay locked meanwhile.

@@ -16,7 +16,10 @@ class PausedUpdateTests(unittest.TestCase):
   m={'originalHash':'old','frontNodeID':'old-node'};before=copy.deepcopy(m)
   with patch('configuration.selected_nodes_unchanged',side_effect=ValueError('changed')) as check:
    self.assertFalse(review_paused_sources(m)['valid']);self.assertEqual(m,before);check.assert_called_once_with(m)
+ def test_unconfigured_install_skips_review(self):
+  with patch('configuration.selected_nodes_unchanged') as check:
+   self.assertEqual(review_paused_sources({}),{'valid':True,'unconfigured':True});check.assert_not_called()
  def test_io_failure_is_not_silently_treated_as_config_edit(self):
   with patch('configuration.selected_nodes_unchanged',side_effect=PermissionError()):
-   with self.assertRaises(PermissionError):review_paused_sources({})
+   with self.assertRaises(PermissionError):review_paused_sources({'frontNodeID':'node'})
 if __name__=='__main__':unittest.main()

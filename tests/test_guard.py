@@ -134,11 +134,11 @@ class ResolverCacheTests(unittest.TestCase):
             self.assertEqual(doh.call_count, 2)
 
 class GuardTests(unittest.TestCase):
-    def test_only_chrome_proxy_connections_closed(self):
-        ident='12345678-1234-1234-1234-123456789012'
-        replies=[{'connections':[{'id':ident,'metadata':{'processPath':g.CHROME+'MacOS/Google Chrome'}},{'id':'other','metadata':{'processPath':'/Applications/Other.app/a'}}]}, {}, {'connections':[]}]
+    def test_only_protected_app_connections_closed(self):
+        ident='12345678-1234-1234-1234-123456789012';m={'apps':[{'path':'/Applications/Business.app','name':'Business'}]}
+        replies=[{'connections':[{'id':ident,'metadata':{'processPath':'/Applications/Business.app/Contents/MacOS/Business'}},{'id':'other','metadata':{'processPath':'/Applications/Other.app/a'}}]}, {}, {'connections':[]}]
         with patch('guardlib.api',side_effect=replies) as api:
-            self.assertEqual(g.close_protected_connections({}),[ident]);self.assertEqual(api.call_args_list[1].args,({},'/connections/'+ident,'DELETE'))
+            self.assertEqual(g.close_protected_connections(m),[ident]);self.assertEqual(api.call_args_list[1].args,(m,'/connections/'+ident,'DELETE'))
     def test_arbitrary_controller_delete_rejected(self):
         with self.assertRaises(ValueError):g.api({},'/configs','DELETE')
     def test_unknown_pf_topology_rejected(self):

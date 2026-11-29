@@ -125,19 +125,13 @@ struct OrdinaryConnectivity: Decodable, Sendable, Equatable {
 }
 struct BrowserEvidence: Decodable, Sendable, Equatable {
     var completed: Bool?
-    var releasing: Bool?
-    var mode: String?
-    var paired: Bool?
-    var active: Bool; var connected: Bool; var pending: Bool
+    var chromeAvailable: Bool
+    var active: Bool
     var checkedAt: Double?; var coverage: String; var scope: String
 }
 struct GuardCapabilities: Decodable, Sendable, Equatable {
-    var applicationSelection: String?
     var diagnosticBrowserBundleID: String?
-    var protectedBundleIDs: [String]
     var maxApplications: Int
-    var browserPairingRequired: Bool
-    var remoteReceiptVerified: Bool
 }
 struct RoutePreset: Decodable, Identifiable, Sendable, Equatable {
     var id: String
@@ -158,14 +152,11 @@ struct LiveSnapshot: Decodable, Sendable, Equatable {
     var capabilities: GuardCapabilities?
     var browser: BrowserEvidence?
     var phase: String
-    var healthSupported: Bool?
     var checks: [HealthCheck]?
     var lastFault: FaultSnapshot?
     var recovery: RecoveryState?
     var frontEndpoint: String?
     var landingEndpoint: String?
-    var backendVersion: Int?
-    var configurationSupported: Bool?
     var configurationRevision: String?
     var protectedApps: [ProtectedApplication]?
     var frontNodeID: String?
@@ -208,7 +199,7 @@ enum GuardSocket {
         var noSignal: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
         var address = sockaddr_un(); address.sun_family = sa_family_t(AF_UNIX)
-        let name = Array("/var/run/local.routeguard.lab/control.sock".utf8CString)
+        let name = Array("/var/run/local.routeguard/control.sock".utf8CString)
         withUnsafeMutableBytes(of: &address.sun_path) { raw in raw.copyBytes(from: name.map { UInt8(bitPattern: $0) }) }
         let connected = withUnsafePointer(to: &address) { ptr in ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
         guard connected == 0 else { throw NSError(domain: "Guard", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法连接本机保护后台"]) }
@@ -464,29 +455,22 @@ final class InputActivityMonitor: @unchecked Sendable {
     }
     var busy: Bool { operation != nil }
     var phase: String { connected ? snapshot?.phase ?? "UNKNOWN" : "UNAVAILABLE" }
-    var supported: Bool { snapshot?.backendVersion == 2 && connected }
-    var dailyReady: Bool {
-        supported
-            && (snapshot?.recoveryRevision ?? 0) >= 15
-            && ["signed-bundles", "signed-bundles-and-cli"].contains(snapshot?.capabilities?.applicationSelection ?? "")
-            && snapshot?.browser != nil
-    }
-    var configurable: Bool { dailyReady && snapshot?.configurationSupported == true }
+    /// The backend built from the same source as this app; `tests/test_preflight.py` keeps it equal to the daemon's.
+    static let backendRevision = 48
+    /// Any revision of this backend: enough to pause it safely and to show its state.
+    var supported: Bool { connected && snapshot?.recoveryRevision != nil }
+    /// App and backend are installed together, so one revision match covers every capability.
+    var dailyReady: Bool { supported && snapshot?.recoveryRevision == LiveStore.backendRevision }
+    var configurable: Bool { dailyReady }
     func supports(_ app: ProtectedApplication) -> Bool { dailyReady && !app.bundleID.isEmpty && app.bundleID != snapshot?.capabilities?.diagnosticBrowserBundleID && app.eligible != false }
     var savedAppsSupported: Bool { !selectedApplications.isEmpty && selectedApplications.count <= (snapshot?.capabilities?.maxApplications ?? 0) && selectedApplications.allSatisfy { supports($0) } }
-    var browserPaired: Bool { snapshot?.browser?.paired == true }
+    var chromeAvailable: Bool { snapshot?.browser?.chromeAvailable == true }
     var browserConnectionLabel: String {
         guard connected else { return "未核实" }
         guard dailyReady else { return "后台待更新" }
-        if snapshot?.browser?.releasing == true { return "正在恢复 Chrome" }
         if snapshot?.browser?.completed == true && phase == "GUARDED" { return "本轮启动自检通过" }
-        if snapshot?.browser?.mode == "isolated-cdp" {
-            if snapshot?.browser?.active == true { return "独立 Chrome 自检中" }
-            return browserPaired ? "独立 Chrome · 免配对" : "未找到 Chrome"
-        }
-        if snapshot?.browser?.connected == true { return "已连接 · 待自检" }
-        if browserPaired { return ["PAUSED", "ORDINARY_LOCKED"].contains(phase) ? "已配对 · 待启动" : "等待连接" }
-        return "未配对"
+        if snapshot?.browser?.active == true { return "独立 Chrome 自检中" }
+        return chromeAvailable ? "独立 Chrome · 就绪" : "未找到 Chrome"
     }
     func groupSummary(_ group: CheckGroup) -> String {
         guard healthAvailable else { return "未核实" }
@@ -505,11 +489,7 @@ final class InputActivityMonitor: @unchecked Sendable {
         if dirty { return "请先保存或撤销配置修改" }
         if candidateActive { return "请先完成或取消线路检查" }
         if let blocked = snapshot?.startBlocked { return blocked }
-        if !browserPaired {
-            return snapshot?.capabilities?.browserPairingRequired == false
-                ? "未找到 Google Chrome，无法执行独立自检"
-                : "首次使用需要连接 Chrome 检测扩展"
-        }
+        if !chromeAvailable { return "未找到 Google Chrome，无法执行独立自检" }
         return nil
     }
     var startButtonTitle: String { phase == "ORDINARY_LOCKED" ? "重新检查并启用" : "检查并启用" }
@@ -835,7 +815,7 @@ final class InputActivityMonitor: @unchecked Sendable {
         case "PAUSED": return "保护已暂停"
         case "GUARDED": return "保护中"
         case "CHECKING": return "正在检查保护条件"
-        case "BROWSER_CHECKING": return snapshot?.browser?.releasing == true ? "正在恢复 Chrome" : "浏览器启动自检"
+        case "BROWSER_CHECKING": return "浏览器启动自检"
         case "WAKE_BROWSER_CHECKING": return "唤醒浏览器自检"
         case "WAKE_CHECKING": return "唤醒复检中"
         case "COOLDOWN": return "网络已阻断"
@@ -929,7 +909,7 @@ final class InputActivityMonitor: @unchecked Sendable {
         default: return readableReason(snapshot?.reason ?? "正在核验保护条件")
         }
     }
-    var healthAvailable: Bool { connected && snapshot?.healthSupported == true }
+    var healthAvailable: Bool { connected }
     func checkState(_ check: HealthCheck) -> String {
         if !connected { return "unknown" }
         if phase == "PAUSED" && check.status != "unsupported" { return "inactive" }
@@ -983,7 +963,6 @@ func readableReason(_ reason: String) -> String {
         "unowned anchor is not empty": "防火墙中有不属于本软件的规则",
         "nonempty earlier PF anchor requires review": "防火墙中有旧规则，需要先检查",
         "missing PF ownership token": "缺少防火墙规则归属记录",
-        "legacy PF ownership requires pause before updating": "旧版防火墙规则需要先暂停保护再更新",
         "unsupported PF main rules; nothing overwritten": "不支持当前防火墙主规则，未做任何修改",
         "launch rules not prepared": "启动拦截规则未准备好",
         "launch gate rules differ": "启动拦截规则与启用时不一致",

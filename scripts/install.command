@@ -4,7 +4,7 @@
 #   ./scripts/install.command --check-only  只检查，不安装任何内容
 set -euo pipefail
 ROOT="${0:A:h}/.."
-BASE="/Library/Application Support/LocalRouteGuardLab"
+BASE="/Library/Application Support/LocalRouteGuard"
 CHECK_ONLY=0
 [[ "${1:-}" == "--check-only" ]] && CHECK_ONLY=1
 

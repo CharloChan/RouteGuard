@@ -245,7 +245,7 @@ class CompanionRefreshOnArmTests(unittest.TestCase):
             self.assertTrue(any('releases/' in r and r.endswith(',REJECT') for r in rules))
             self.assertEqual(rules[-2:], ['DOMAIN,example.com,DIRECT', 'MATCH,PROXY'])
 
-    def test_refresh_bundle_refuses_legacy_changed_original_config_or_changed_team(self):
+    def test_refresh_bundle_refuses_changed_team_or_unselected_nodes(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
             orig_cfg = home / 'clash.yaml'
@@ -288,8 +288,8 @@ class CompanionRefreshOnArmTests(unittest.TestCase):
             with patch('protected_apps._is_macho_executable', return_value=True), patch(
                 'protected_apps.cmd', return_value=fake_ok_team
             ):
-                # Without saved node identities the old whole-file guard still applies.
-                with self.assertRaisesRegex(ValueError, '主配置或规则已变化'):
+                # A changed main config is followed only for selected nodes; without them it is refused.
+                with self.assertRaisesRegex(ValueError, '尚未设定线路'):
                     configuration.refresh_bundle(bundle)
 
 

@@ -9,7 +9,7 @@
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.guard.flow.preview</string>
+	<string>local.routeguard.app</string>
 	<key>CFBundleName</key>
 	<string>线路保护</string>
 	<key>CFBundlePackageType</key>

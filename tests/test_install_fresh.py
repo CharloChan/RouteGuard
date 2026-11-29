@@ -76,7 +76,7 @@ class InitialManifestTests(unittest.TestCase):
                     FreshMac(folder).manifest(interface)
 
     def test_lays_down_private_files_and_never_overwrites(self):
-        base = Path(self.tmp.name) / 'LocalRouteGuardLab'
+        base = Path(self.tmp.name) / 'LocalRouteGuard'
         core = Path(self.tmp.name) / 'verge-mihomo'
         core.write_bytes(b'core')
         core.chmod(0o755)
