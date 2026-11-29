@@ -162,6 +162,20 @@ class FaultTripEnforcementTests(unittest.TestCase):
         self.assertEqual(r.state['faultClosedConnections'], 1)
         self.assertIsNotNone(r.cooldown.deadline)
 
+    def test_trip_reports_connections_it_could_not_close(self):
+        r = self._resident()
+        with tempfile.TemporaryDirectory() as tmp, patch('resident.BASE', Path(tmp)), patch(
+            'resident.transition'
+        ), patch('resident.stop_protected_apps', return_value={'signalled': [], 'remaining': [], 'stableZero': True}), patch(
+            'resident.close_protected_connections', side_effect=RuntimeError('controller unreachable')
+        ):
+            r.trip('IP_CHANGED')
+
+        self.assertEqual(r.state['phase'], 'COOLDOWN')
+        self.assertIsNone(r.state['faultClosedConnections'])
+        self.assertEqual(r.state['faultCloseError'], 'controller unreachable')
+        self.assertEqual(r.emit.call_args_list[-1].kwargs['closeError'], 'controller unreachable')
+
     def test_trip_still_locks_santa_and_kills_apps_even_if_pf_block_fails(self):
         r = self._resident()
         r.fw.load.side_effect = RuntimeError('pfctl failed')

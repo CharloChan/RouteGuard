@@ -320,8 +320,6 @@ final class InputActivityMonitor: @unchecked Sendable {
 @MainActor final class LiveStore: ObservableObject {
     typealias Sender = @Sendable (String, Data?) async throws -> LiveSnapshot
     private let send: Sender
-    private let browserOpener: @MainActor (URL) async throws -> Void
-    @Published var openingBrowser = false
     @Published var snapshot: LiveSnapshot?
     @Published var catalog: ConfigurationCatalog?
     @Published var connected = false
@@ -410,14 +408,8 @@ final class InputActivityMonitor: @unchecked Sendable {
     let inputMonitor = InputActivityMonitor()
     init(autoRefresh: Bool = true, send: @escaping Sender = { action, payload in
         try await Task.detached { try GuardSocket.call(action, payload: payload) }.value
-    }, browserOpener: @escaping @MainActor (URL) async throws -> Void = { url in
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-            }
-        }
     }) {
-        self.send = send; self.browserOpener = browserOpener
+        self.send = send
         if autoRefresh {
             preflightLoader = { await LiveStore.bundledPreflight() }
             inputMonitor.start()
@@ -536,7 +528,6 @@ final class InputActivityMonitor: @unchecked Sendable {
         if hours < 24 { return "\(hours) 小时 \(minutes % 60) 分" }
         return "\(hours / 24) 天 \(hours % 24) 小时"
     }
-    var appNames: String { selectedApplications.isEmpty ? (snapshot == nil ? "未读取" : "尚未选择") : selectedApplications.map(\.name).joined(separator: "、") }
     var savedDraft: ConfigurationDraft {
         let paths = selectedApplications.map(\.path)
         return ConfigurationDraft(
@@ -554,7 +545,7 @@ final class InputActivityMonitor: @unchecked Sendable {
     var candidateState: String { snapshot?.candidate?.state ?? "none" }
     var candidateActive: Bool { ["checking", "ready"].contains(candidateState) }
     var editingLocked: Bool { !configurable || busy || phase != "PAUSED" || candidateActive }
-    var canArm: Bool { startBlockReason == nil && !showsBusy && !openingBrowser && ["PAUSED", "ORDINARY_LOCKED"].contains(phase) }
+    var canArm: Bool { startBlockReason == nil && !showsBusy && ["PAUSED", "ORDINARY_LOCKED"].contains(phase) }
     var canPause: Bool { supported && !showsBusy && phase != "PAUSED" }
     @Published var customTargets: [ProtectedApplication] = []
     var draftApplications: [ProtectedApplication] {
@@ -781,14 +772,6 @@ final class InputActivityMonitor: @unchecked Sendable {
         let obj = try JSONSerialization.jsonObject(with: raw)
         return try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
     }
-    func openChrome() async {
-        guard !openingBrowser, connected, ["PAUSED", "BROWSER_CHECKING"].contains(phase) else { return }
-        openingBrowser = true
-        defer { openingBrowser = false }
-        let path = "/Applications/Google Chrome.app"
-        do { try await browserOpener(URL(fileURLWithPath: path)) }
-        catch { self.error = "Chrome 未能打开：\(error.localizedDescription)。未重新尝试；保护仍以后台状态为准。" }
-    }
     func loadCatalog() {
         guard configurable, phase == "PAUSED", !busy, !candidateActive else { return }
         perform("configuration-catalog")
@@ -849,28 +832,6 @@ final class InputActivityMonitor: @unchecked Sendable {
         default: return "exclamationmark.shield"
         }
     }
-    var appStatus: String {
-        if !supported || operation == "arm" || operation == "pause" { return "未核实" }
-        if phase == "PAUSED" { return "不受限制" }
-        if phase == "GUARDED" { return dailyReady && snapshot?.browser?.completed == true && snapshot?.browser?.checkedAt != nil ? "已验证配置可联网" : "未核实" }
-        if phase == "BROWSER_CHECKING" { return "启动已锁定 · 等待自检" }
-        if phase == "WAKE_BROWSER_CHECKING" { return "窗口保持冻结 · 等待复检" }
-        if phase == "SLEEP_HOLD" || phase == "WAKE_CHECKING" { return "窗口已保留 · 启动锁定" }
-        return snapshot?.strictLaunchGateAvailable == true ? "启动已锁定" : "拦截未核实"
-    }
-    var networkStatus: String {
-        if !supported || operation == "arm" || operation == "pause" { return "等待确认" }
-        switch phase {
-        case "GUARDED": return "受保护联网"
-        case "BROWSER_CHECKING", "WAKE_BROWSER_CHECKING": return "应用联网已阻断"
-        case "PAUSED": return snapshot?.ordinaryConnectivity == nil ? (snapshot?.networkRestored == true ? "普通联网" : "恢复未核实") : connectivityLabel
-        case "ORDINARY_LOCKED": return networkReleased ? "阻断已解除" : "恢复未核实"
-        case "RESTORING": return "恢复配置中"
-        case "ERROR": return snapshot?.recovery?.networkBlocked == true ? "已阻断" : "阻断未核实"
-        case "BLOCKED", "COOLDOWN", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "SLEEP_HOLD", "WAKE_CHECKING": return "已阻断"
-        default: return "未核实"
-        }
-    }
     var networkReleased: Bool { connected && (snapshot?.networkReleased ?? snapshot?.networkRestored ?? false) }
     var networkHold: Bool { phase == "SLEEP_HOLD" && snapshot?.holdKind == "network" }
     var connectivityLabel: String {
@@ -887,17 +848,13 @@ final class InputActivityMonitor: @unchecked Sendable {
         guard connected, let seconds = snapshot?.cooldownSeconds, seconds > 0 else { return nil }
         return seconds
     }
-    var cooldownPolicyLabel: String {
-        guard let seconds = cooldownDuration else { return "等待后台提供时长" }
-        return "应用退出并锁定后 \(seconds) 秒"
-    }
     var subtitle: String {
         if !connected { return "无法确认当前保护状态" }
         if operation == "arm" || operation == "pause" { return "等待后台确认" }
         switch phase {
         case "PAUSED": return "沿用当前 Clash，应用可自由联网"
         case "GUARDED": return "固定出口 · 所选应用"
-        case "BROWSER_CHECKING": return openingBrowser ? "正在打开 Chrome，应用联网保持阻断" : "自检与 Chrome 代理恢复确认后恢复应用联网"
+        case "BROWSER_CHECKING": return "自检通过后恢复应用联网"
         case "WAKE_BROWSER_CHECKING": return "保留窗口，浏览器复检通过后恢复访问"
         case "COOLDOWN": return cooldownDuration.map { "应用退出并锁定后等待 \($0) 秒恢复联网" } ?? "等待后台确认恢复时长"
         case "ORDINARY_LOCKED": return "应用仍锁定，重新检查后才能启动"
@@ -919,10 +876,6 @@ final class InputActivityMonitor: @unchecked Sendable {
         snapshot?.checks ?? [("main-core","Clash 核心响应"),("core","固定链路核心"),("tun","TUN 与系统路由"),("chain","前置 → 落地绑定"),("exit","最终出口 IP"),("dns","线路 DNS 解析"),("dns-leak","直连 DNS 探针"),("ipv6-leak","直连 IPv6 探针"),("udp","应用 UDP 防护"),("launch","启动拦截组件"),("firewall","防火墙"),("power","后台与睡眠保护"),("webrtc","浏览器 WebRTC 验收")].map {
             HealthCheck(id: $0.0, title: $0.1, status: "unknown", detail: "当前后台尚未提供分项证据", evidence: [])
         }
-    }
-    var leakLabel: String {
-        guard phase == "GUARDED", let leaks = snapshot?.leaks else { return "未在保护中验证" }
-        return Date().timeIntervalSince1970 - leaks.checkedAt > 30 ? "结果已过期" : leaks.ok ? "本轮未发现绕行" : "检测失败"
     }
 }
 /// Backend reasons are English identifiers; users see Chinese. Exact matches first, then reasons that carry a

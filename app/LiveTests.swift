@@ -11,13 +11,6 @@ actor TestSender {
     }
     func recorded() -> [String] { actions }
 }
-@MainActor final class TestOpener {
-    var count = 0; var fail = false
-    func open(_ url: URL) throws {
-        count += 1; precondition(url.path == "/Applications/Google Chrome.app")
-        if fail { throw NSError(domain: "test open failure", code: 1) }
-    }
-}
 @main struct DailyFlowTests {
     @MainActor static func main() async throws {
         var assertions = 0
@@ -62,20 +55,18 @@ actor TestSender {
         s.snapshot?.candidate?.apps?[0].bundleID = "com.google.Chrome"; check(!s.canCommit, "unsupported candidate rejected")
         s.receive(candidate); s.snapshot?.candidate?.expiresAt = 1; check(!s.canCommit, "expired candidate rejected")
         s.receive(base); s.connected = false
-        check(!s.canArm && !s.networkReleased && s.appStatus == "未核实", "disconnect removes assurance")
+        check(!s.canArm && !s.networkReleased, "disconnect removes assurance")
         s.receive(base); s.snapshot?.phase = "ORDINARY_LOCKED"; s.snapshot?.strictLaunchGateAvailable = true; s.snapshot?.networkReleased = true
         check(s.canArm && s.startButtonTitle == "重新检查并启用", "closed locked Chrome can start checking")
-        check(s.appStatus == "启动已锁定" && s.networkStatus == "阻断已解除", "network and app separate")
         s.snapshot?.phase = "WAITING_FOR_CORE"; s.snapshot?.networkReleased = false
-        check(s.title == "等待 Clash 启动" && s.networkStatus == "已阻断", "dependency wait is not ordinary connectivity")
-        check(!s.canArm && s.canPause && s.appStatus == "启动已锁定", "dependency wait retains app lock and pause control")
+        check(s.title == "等待 Clash 启动", "dependency wait is not ordinary connectivity")
+        check(!s.canArm && s.canPause, "dependency wait retains app lock and pause control")
         s.snapshot?.phase = "WAITING_FOR_NETWORK"
-        check(s.title == "等待网络就绪" && s.networkStatus == "已阻断", "network wait is not a DNS probe failure")
-        check(!s.canArm && s.canPause && s.appStatus == "启动已锁定", "network wait does not unlock business apps")
+        check(s.title == "等待网络就绪", "network wait is not a DNS probe failure")
+        check(!s.canArm && s.canPause, "network wait does not unlock business apps")
         s.snapshot?.phase = "BROWSER_CHECKING"
-        check(!s.canArm && s.canPause && s.networkStatus == "应用联网已阻断", "restricted stage not business access")
-        s.snapshot?.phase = "WAKE_BROWSER_CHECKING"; check(s.appStatus == "窗口保持冻结 · 等待复检", "wake is restricted")
-        s.snapshot?.phase = "SLEEP_HOLD"; check(s.appStatus.contains("窗口已保留") && s.networkStatus == "已阻断", "sleep keeps windows blocked")
+        check(!s.canArm && s.canPause, "restricted stage not business access")
+        s.snapshot?.phase = "SLEEP_HOLD"
         check(!s.networkHold && s.subtitle.contains("唤醒"), "sleep hold waits for wake")
         s.snapshot?.holdKind = "network"; check(s.networkHold && s.subtitle.contains("网络就绪"), "network hold waits for network")
         s.snapshot?.holdKind = nil
@@ -88,8 +79,6 @@ actor TestSender {
         s.draft.apps.removeAll(); check(s.canProbe && s.draftApplications.isEmpty, "empty draft can be saved without inserting Chrome")
         var empty = base; empty.protectedApps = []; s.receive(empty); s.discardDraft()
         check(s.savedDraft.apps.isEmpty && !s.canArm, "empty saved list never defaults to diagnostic Chrome")
-        s.receive(base); s.discardDraft(); s.snapshot?.phase = "BROWSER_CHECKING"
-        check(s.appStatus == "启动已锁定 · 等待自检", "diagnostic execution does not unlock business apps")
         let ids = CheckGroup.all.flatMap(\.ids)
         check(Set(ids).count == 25 && ids.count == 25 && ids.contains("lan-proxy") && !ids.contains("remote-dns"), "local checks grouped exactly once")
         s.receive(base); s.snapshot?.phase = "GUARDED"
@@ -100,29 +89,24 @@ actor TestSender {
         s.snapshot?.phase = "PAUSED"; check(s.groupSummary(CheckGroup.all[0]) == "已暂停", "paused not green")
 
         var restricted = base; restricted.phase = "BROWSER_CHECKING"; restricted.browser?.active = true
-        let sender = TestSender([restricted, restricted, restricted]); let opener = TestOpener()
-        let flow = LiveStore(autoRefresh: false, send: { try await sender.call($0, $1) }, browserOpener: { try opener.open($0) })
+        let sender = TestSender([restricted, restricted, restricted])
+        let flow = LiveStore(autoRefresh: false, send: { try await sender.call($0, $1) })
         flow.receive(base); flow.perform("arm"); flow.perform("arm"); try await settled(flow)
-        check(await sender.recorded() == ["arm"] && opener.count == 0, "duplicate click sends one arm; daemon owns browser entry")
+        check(await sender.recorded() == ["arm"], "duplicate click sends one arm")
         await flow.refresh(); await flow.refresh()
-        check(opener.count == 0 && flow.phase == "BROWSER_CHECKING", "refresh never reopens or releases")
+        check(flow.phase == "BROWSER_CHECKING", "refresh keeps the check running")
         var locked = base; locked.phase = "ORDINARY_LOCKED"
-        let rs = TestSender([restricted]); let ro = TestOpener()
-        let recovery = LiveStore(autoRefresh: false, send: { try await rs.call($0, $1) }, browserOpener: { try ro.open($0) })
+        let rs = TestSender([restricted])
+        let recovery = LiveStore(autoRefresh: false, send: { try await rs.call($0, $1) })
         recovery.receive(locked); recovery.perform("arm"); try await settled(recovery)
-        check(await rs.recorded() == ["arm"] && ro.count == 0, "recovery never sends pause to bypass lock")
+        check(await rs.recorded() == ["arm"], "recovery never sends pause to bypass lock")
         var failed = base; failed.phase = "COOLDOWN"; failed.error = "DNS failed"
-        let bs = TestSender([failed]); let bo = TestOpener()
-        let bad = LiveStore(autoRefresh: false, send: { try await bs.call($0, $1) }, browserOpener: { try bo.open($0) })
+        let bs = TestSender([failed])
+        let bad = LiveStore(autoRefresh: false, send: { try await bs.call($0, $1) })
         bad.receive(base); bad.perform("arm"); try await settled(bad)
-        check(bo.count == 0 && bad.error == "DNS failed" && bad.phase == "COOLDOWN", "failed check never opens Chrome")
-        let es = TestSender([restricted, restricted]); let eo = TestOpener(); eo.fail = true
-        let broken = LiveStore(autoRefresh: false, send: { try await es.call($0, $1) }, browserOpener: { try eo.open($0) })
-        broken.receive(base); broken.perform("arm"); try await settled(broken); await broken.refresh()
-        check(eo.count == 0 && broken.connected && broken.error.isEmpty && broken.networkStatus == "应用联网已阻断", "UI never duplicates the daemon browser entry launch")
+        check(bad.error == "DNS failed" && bad.phase == "COOLDOWN", "failed check reports the backend error")
         s.receive(base); s.snapshot?.phase = "GUARDED"; s.snapshot?.browser?.completed = true; s.snapshot?.browser?.active = false; s.snapshot?.browser?.checkedAt = 1
         check(s.browserConnectionLabel == "本轮启动自检通过", "closed Chrome does not invalidate activation evidence")
-        check(s.appStatus == "已验证配置可联网", "business access uses completed activation proof")
 
         // Presets, idle exit, manual recheck
         var p3 = base
@@ -131,8 +115,8 @@ actor TestSender {
         s.receive(p3)
         s.applyPreset(p3.presets![0])
         check(s.draft.frontID == "f" && s.draft.landingID == "l" && s.draft.apps == Set(["/Applications/Business.app"]), "applying preset loads draft for fresh egress check")
-        let ps = TestSender([p3, p3]); let po = TestOpener()
-        let p3Store = LiveStore(autoRefresh: false, send: { try await ps.call($0, $1) }, browserOpener: { try po.open($0) })
+        let ps = TestSender([p3, p3])
+        let p3Store = LiveStore(autoRefresh: false, send: { try await ps.call($0, $1) })
         p3Store.receive(p3); p3Store.setIdleExit(minutes: 20); try await settled(p3Store)
         var guardedP3 = p3; guardedP3.phase = "GUARDED"
         p3Store.receive(guardedP3); p3Store.perform("recheck"); try await settled(p3Store)
@@ -275,7 +259,7 @@ actor TestSender {
         check(FirstUseTourStep.allCases.filter(\.allowsCutoutPassthrough) == [.routeGlobe, .armProtection], "only globe and final arm button allow underlying cutout passthrough")
         check(FirstUseTourStep.allCases.allSatisfy { !$0.title.contains("起飞") && !$0.title.contains("航程") && !$0.detail.contains("主控台") }, "tour copy stays faithful to RouteGuard native terminology")
         // A quick request leaves other controls still; a slow one dims them after 0.3 s, and only one runs at a time.
-        let slow = LiveStore(autoRefresh: false, send: { _, _ in try await Task.sleep(nanoseconds: 600_000_000); return base }, browserOpener: { _ in })
+        let slow = LiveStore(autoRefresh: false, send: { _, _ in try await Task.sleep(nanoseconds: 600_000_000); return base })
         slow.receive(base)
         slow.perform("set-keep-awake", parameters: ["enabled": true])
         check(slow.busy && !slow.showsBusy && slow.canArm, "request in flight does not dim controls at once")

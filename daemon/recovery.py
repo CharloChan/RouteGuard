@@ -12,7 +12,7 @@ from guardlib import BASE, LABEL, Firewall, api, atomic, cmd, processes
 
 
 def load_manifest(base=BASE):
-    """Prefer current configuration.json manifest; fall back to legacy manifest.json."""
+    """The saved configuration's manifest; before a route is saved, the install manifest."""
     config_path = base / 'configuration.json'
     if config_path.exists():
         data = json.loads(config_path.read_text())

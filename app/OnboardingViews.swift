@@ -55,40 +55,6 @@ struct PreflightReport: Codable, Equatable, Sendable {
     static func decode(from data: Data) throws -> PreflightReport {
         try JSONDecoder().decode(PreflightReport.self, from: data)
     }
-
-    /// Reference samples for SwiftUI testing & offline visual verification (never used unless injected).
-    static let sampleMissingSanta = PreflightReport(
-        ready: false,
-        items: [
-            .init(id: "xcode_clt", title: "Xcode 命令行工具", reason: "用于本地编译与校验底层辅助组件。", passed: true, detail: "已安装", actionKind: .copyCommand, actionLabel: nil, actionValue: "xcode-select --install", secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "clash_tun", title: "Clash Verge · TUN 与服务模式", reason: "用于承接日常应用分流，并与固定出口隔离通道协同工作。", passed: true, detail: "运行中", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "chrome", title: "Google Chrome", reason: "用于启用保护前核验浏览器真实出口 IP，确认无泄露后再放行。", passed: true, detail: "已安装", actionKind: .openURL, actionLabel: nil, actionValue: "https://www.google.com/chrome/", secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "santa_fda", title: "Santa 系统扩展与完全磁盘访问", reason: "用于在断网或出口异常时拦截受保护应用启动，不读取你的个人文件。", passed: false, detail: "需在系统设置开启", actionKind: .openSettings, actionLabel: "打开系统设置", actionValue: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles", secondaryLabel: "如何开启", secondaryValue: nil, commandPreview: nil, showsToggleDiagram: true, helpSteps: ["在「隐私与安全性 › 完全磁盘访问权限」中找到 Santa 并开启开关。", "切回线路保护窗口后将自动复检，无需手动刷新。"]),
-            .init(id: "daemon", title: "后台保护服务", reason: "用于在底层维护固定出口防火墙规则与休眠唤醒保护。", passed: false, detail: "等待前置权限", actionKind: .copyCommand, actionLabel: "一键复制安装指令", actionValue: "bash scripts/install.command", secondaryLabel: nil, secondaryValue: nil, commandPreview: "bash scripts/install.command", showsToggleDiagram: false, helpSteps: nil),
-        ]
-    )
-
-    static let sampleMissingChrome = PreflightReport(
-        ready: false,
-        items: [
-            .init(id: "xcode_clt", title: "Xcode 命令行工具", reason: "用于本地编译与校验底层辅助组件。", passed: true, detail: "已安装", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "clash_tun", title: "Clash Verge · TUN 与服务模式", reason: "用于承接日常应用分流，并与固定出口隔离通道协同工作。", passed: true, detail: "运行中", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "santa_fda", title: "Santa 系统扩展与完全磁盘访问", reason: "用于在断网或出口异常时拦截受保护应用启动，不读取你的个人文件。", passed: true, detail: "已授权", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "daemon", title: "后台保护服务", reason: "用于在底层维护固定出口防火墙规则与休眠唤醒保护。", passed: true, detail: "已就绪", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "chrome", title: "Google Chrome", reason: "用于启用保护前核验浏览器真实出口 IP，确认无泄露后再放行。", passed: false, detail: "未检测到应用", actionKind: .openURL, actionLabel: "前往下载 Chrome", actionValue: "https://www.google.com/chrome/", secondaryLabel: "复制 brew 指令", secondaryValue: "brew install --cask google-chrome", commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-        ]
-    )
-
-    static let sampleMissingDaemon = PreflightReport(
-        ready: false,
-        items: [
-            .init(id: "xcode_clt", title: "Xcode 命令行工具", reason: "用于本地编译与校验底层辅助组件。", passed: true, detail: "已安装", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "chrome", title: "Google Chrome", reason: "用于启用保护前核验浏览器真实出口 IP，确认无泄露后再放行。", passed: true, detail: "已安装", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "daemon", title: "安装后台保护服务", reason: "用于在底层维护固定出口防火墙规则与休眠唤醒保护；安装后保持待命，不改动原 Clash 配置。", passed: false, detail: "尚未安装", actionKind: .copyCommand, actionLabel: "一键复制安装指令", actionValue: "bash scripts/install.command", secondaryLabel: nil, secondaryValue: nil, commandPreview: "bash scripts/install.command", showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "clash_tun", title: "Clash Verge · TUN 与服务模式", reason: "用于承接日常应用分流，并与固定出口隔离通道协同工作。", passed: false, detail: "安装后核验", actionKind: nil, actionLabel: nil, actionValue: nil, secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: false, helpSteps: nil),
-            .init(id: "santa_fda", title: "Santa 系统扩展与完全磁盘访问", reason: "用于在断网或出口异常时拦截受保护应用启动，不读取你的个人文件。", passed: false, detail: "安装后核验", actionKind: .openSettings, actionLabel: "打开系统设置", actionValue: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles", secondaryLabel: nil, secondaryValue: nil, commandPreview: nil, showsToggleDiagram: true, helpSteps: nil),
-        ]
-    )
 }
 
 enum OnboardingStore {

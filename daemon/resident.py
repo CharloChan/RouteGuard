@@ -692,13 +692,12 @@ class Resident(Guard):
         self.state['apps'] = apps
         self.state['appsExitedAt'] = continuous() if apps.get('stableZero', False) else None
 
-        # 5. Best-effort drain any residual protected proxy connections in Clash Mihomo.
-        closed_conns = 0
+        # 5. Drain residual protected proxy connections in Clash Mihomo. PF already blocks them, so a
+        # failure here does not stop the trip; it is reported instead of being counted as zero.
         try:
-            closed_conns = len(close_protected_connections(self.m))
-        except Exception:
-            pass
-        self.state['faultClosedConnections'] = closed_conns
+            self.state.update(faultClosedConnections=len(close_protected_connections(self.m)), faultCloseError=None)
+        except Exception as exc:
+            self.state.update(faultClosedConnections=None, faultCloseError=str(exc)[:160])
 
         if pf_block_error is not None:
             self.emit('TRIP_PF_BLOCK_FAILED', reason=str(reason), error=str(pf_block_error), **apps)
@@ -712,7 +711,7 @@ class Resident(Guard):
         )
         if self.cooldown.deadline is not None:
             self.state['phase'] = 'COOLDOWN'
-        self.emit('BLOCKED_THEN_LOCKED_AND_CLOSED', reason=str(reason), closedConnections=closed_conns, **apps)
+        self.emit('BLOCKED_THEN_LOCKED_AND_CLOSED', reason=str(reason), closedConnections=self.state['faultClosedConnections'], closeError=self.state['faultCloseError'], **apps)
 
     def hold(self, kind):
         """No proxy fault: block the machine, lock and freeze targets, recheck later (never kill)."""
