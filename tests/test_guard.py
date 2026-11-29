@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import guardlib as g
 from ipv4_gateway import Gateway,public4,exact
 from guard_service import Guard
+from support import make_resident
 
 class GatewayTests(unittest.TestCase):
     def test_relay_failure_after_connect_never_sends_second_socks_reply(self):
@@ -149,23 +150,13 @@ class GuardTests(unittest.TestCase):
         r=g.fence_rules(m);self.assertIn('user 0',r);self.assertIn('GUARD_UID0_OUT',r);self.assertIn('GUARD_TUN',r);self.assertIn('GUARD_BLOCK',r);self.assertNotIn('inet6',r)
         m['interface']='en0\npass all'
         with self.assertRaises(ValueError):g.fence_rules(m)
-    def test_block_before_kill(self):
-        with TemporaryDirectory() as d,patch('guard_service.BASE',Path(d)),patch('guard_service.transition') as lock,patch('guard_service.stop_protected_apps',return_value={'remaining':[]}) as kill:
-            guard=Guard.__new__(Guard);guard.m={};guard.state={};guard.events=[];guard.fw=unittest.mock.Mock();guard.emit=unittest.mock.Mock()
-            order=[];guard.fw.load.side_effect=lambda r:order.append('block');kill.side_effect=lambda m:(order.append('kill') or {'remaining':[]})
-            guard.trip('test');self.assertEqual(order,['block','kill']);self.assertEqual(guard.state['phase'],'BLOCKED')
-    def test_failed_block_does_not_report_guarded(self):
-        with TemporaryDirectory() as d,patch('guard_service.BASE',Path(d)),patch('guard_service.transition'),patch('guard_service.stop_protected_apps') as kill:
-            guard=Guard.__new__(Guard);guard.m={};guard.state={'phase':'CHECKING'};guard.fw=unittest.mock.Mock();guard.fw.load.side_effect=RuntimeError('PF failed')
-            with self.assertRaises(RuntimeError):guard.trip('test')
-            kill.assert_not_called();self.assertNotEqual(guard.state['phase'],'GUARDED_LAB')
     def test_control_rejects_arbitrary_action(self):
-        guard=Guard.__new__(Guard)
+        guard=make_resident(self)
         with self.assertRaises(ValueError):guard.action('exec /bin/sh')
     def test_failed_pause_keeps_pf(self):
         with TemporaryDirectory() as d,patch('guard_service.BASE',Path(d)),patch('guard_service.transition'),patch('guard_service.write_lease'),patch('guard_service.api',side_effect=RuntimeError('restore failed')):
             p=Path(d);(p/'armed').touch();(p/'orig').write_text('{}')
-            guard=Guard.__new__(Guard);guard.state={'phase':'GUARDED'};guard.emit=unittest.mock.Mock();guard.m={'originalConfig':str(p/'orig')};guard.fw=unittest.mock.Mock();guard.overlay=True
+            guard=make_resident(self);guard.state={'phase':'GUARDED'};guard.emit=unittest.mock.Mock();guard.m={'originalConfig':str(p/'orig')};guard.fw=unittest.mock.Mock();guard.overlay=True
             with self.assertRaises(RuntimeError):guard.pause()
             self.assertTrue((p/'armed').exists());guard.fw.release.assert_called_once()
             self.assertEqual(guard.fw.load.call_args.args[0],g.BLOCK)

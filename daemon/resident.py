@@ -14,7 +14,6 @@ Key invariants:
 import concurrent.futures
 import contextlib
 import copy
-import datetime
 import hashlib
 import json
 import os
@@ -212,6 +211,10 @@ class Resident(Guard):
         self.learner = DomainLearner(BASE / 'learned-domains.json')
         self.learn_job = None
         self.last_learn = 0.0
+        self.last_start_readiness = -START_READINESS_INTERVAL
+        self.browser_evidence_valid = False
+        self.self_profile = None
+        self.allow_fault_injection = False
         if self.fault_history:
             self.health.fault = self.fault_history[-1]
 
@@ -220,8 +223,7 @@ class Resident(Guard):
             automaticRestoreEnabled=True,
             coverage='UID 物理锁 / Clash 原订阅分流保留 / 固定双跳 / 独立隔离 Chrome 自检 / 普通用户直连探针；远端权威 DNS、STUN 收包未覆盖',
         )
-        if hasattr(self, 'events') and hasattr(self, 'm'):
-            self.publish_status_cache()
+        self.publish_status_cache()
 
     def _load_idle_exit_minutes(self):
         settings_path = BASE / 'settings.json'
@@ -263,8 +265,7 @@ class Resident(Guard):
         if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds not in ALLOWED_COOLDOWN_SECONDS:
             raise ValueError('无效的恢复冷却时长，仅支持 5 / 10 / 15 / 30 秒')
         self.cooldown_seconds = seconds
-        if hasattr(self, 'cooldown') and self.cooldown is not None:
-            self.cooldown.duration = seconds
+        self.cooldown.duration = seconds
         settings_path = BASE / 'settings.json'
         data = {}
         if settings_path.exists():
@@ -276,7 +277,7 @@ class Resident(Guard):
         atomic(settings_path, data)
 
     def _input_monitor_active(self, now):
-        report = getattr(self, 'input_report', None)
+        report = self.input_report
         return bool(report and report['monitor'] and now - report['at'] <= INPUT_REPORT_FRESH)
 
     def idle_seconds(self, now):
@@ -285,7 +286,7 @@ class Resident(Guard):
         if self._input_monitor_active(now):
             report = self.input_report
             return report['idle'] + (now - report['at'])
-        reader = getattr(self, 'idle_reader', read_hid_idle_seconds)
+        reader = self.idle_reader
         return reader()
 
     def _load_keep_awake(self):
@@ -314,8 +315,8 @@ class Resident(Guard):
 
     def _sync_keep_awake(self, force_off=False):
         """Hold a lightweight `caffeinate -i -w <pid>` idle-sleep assertion ONLY while GUARDED and enabled."""
-        desired = (not force_off) and bool(getattr(self, 'keep_awake', False)) and self.state.get('phase') == 'GUARDED'
-        proc = getattr(self, '_keep_awake_proc', None)
+        desired = (not force_off) and bool(self.keep_awake) and self.state.get('phase') == 'GUARDED'
+        proc = self._keep_awake_proc
         if desired:
             if proc is None or proc.poll() is not None:
                 try:
@@ -429,8 +430,8 @@ class Resident(Guard):
             'recoveryRevision': BACKEND_REVISION,
             'capabilities': daily_capabilities(self.m),
             'browser': self.browser_status(),
-            'networkMaintenance': getattr(self.fw, 'maintenance', None),
-            'cooldownSeconds': getattr(self, 'cooldown_seconds', COOLDOWN_SECONDS),
+            'networkMaintenance': self.fw.maintenance,
+            'cooldownSeconds': self.cooldown_seconds,
             'ordinaryConnectivity': self.connectivity.value,
             'connectivityHistory': self.connectivity.history,
             'cooldownRemaining': self.cooldown.remaining(continuous()),
@@ -443,11 +444,11 @@ class Resident(Guard):
             'expectedIP': self.m.get('expectedIP'),
             'chain': self.m.get('expectedChain'),
             'frozenPids': list(self.frozen),
-            'idleExitMinutes': getattr(self, 'idle_exit_minutes', 0),
+            'idleExitMinutes': self.idle_exit_minutes,
             'idleSource': 'input-monitor' if self._input_monitor_active(continuous()) else 'system-hid',
-            'keepAwake': bool(getattr(self, 'keep_awake', False)),
-            'presets': list(getattr(self, 'presets', [])),
-            'faultHistoryCount': len(getattr(self, 'fault_history', [])),
+            'keepAwake': bool(self.keep_awake),
+            'presets': list(self.presets),
+            'faultHistoryCount': len(self.fault_history),
             'checks': self.health.export(self.state['phase']),
             'lastFault': self.health.fault,
             'frontEndpoint': f"{self.m['frontIP']}:{self.m['frontPort']}" if self.m.get('frontIP') else None,
@@ -497,14 +498,13 @@ class Resident(Guard):
         }
 
     def observed_leaks(self):
-        if getattr(self, 'health', None):
-            self.health.leaks(self.state['leaks'])
+        self.health.leaks(self.state['leaks'])
 
     def gatecheck(self, blocked, proof=True):
         self.checked('launch', lambda: self.gate.verify(blocked, proof=proof), '启动拦截组件与规则已核对')
         self.state['strictLaunchGateAvailable'] = True
-        self.state['launchProof'] = getattr(self.gate, 'lastEvidence', None)
-        if proof and self.state['launchProof'] and getattr(self, 'health', None):
+        self.state['launchProof'] = self.gate.lastEvidence
+        if proof and self.state['launchProof'] and self.health:
             self.health.record('launch-proof', detail='执行拒绝事件已核验（允许使用 15 秒内证据）')
 
     def freeze(self):
@@ -545,7 +545,7 @@ class Resident(Guard):
         threading.Thread(target=self.business_gateway.serve_forever, daemon=True).start()
 
     def close_chain(self):
-        if getattr(self, 'business_gateway', None):
+        if self.business_gateway:
             self.business_gateway.shutdown()
             self.business_gateway.server_close()
             self.business_gateway = None
@@ -628,8 +628,7 @@ class Resident(Guard):
             if wake:
                 self.thaw()
         self.network_watcher.start(self.m['interface'])
-        if getattr(self, 'core_watcher', None):
-            self.core_watcher.start()
+        self.core_watcher.start()
         self._sync_keep_awake()
         self.emit('WAKE_RECHECK_PASSED' if wake else 'ALL_CHECKS_PASSED')
 
@@ -639,7 +638,7 @@ class Resident(Guard):
         # 1. Immediately revoke local business gateway tunnels at 0 ms before any subprocess call.
         self.startup_browser_verified = False
         self._transient_frozen = False
-        if getattr(self, 'business_gateway', None):
+        if self.business_gateway:
             self.business_gateway.close_tunnels()
 
         # 2. Enforce kernel PF BLOCK (fail-closed). If PF load fails, still proceed to lock Santa & kill targets.
@@ -651,15 +650,11 @@ class Resident(Guard):
         except Exception as exc:
             pf_block_error = exc
 
-        if getattr(self, 'network_watcher', None):
-            self.network_watcher.stop()
-        if getattr(self, 'core_watcher', None):
-            self.core_watcher.stop()
+        self.network_watcher.stop()
+        self.core_watcher.stop()
         self._sync_keep_awake(force_off=True)
-        if getattr(self, 'health', None):
-            self.health.trip(reason)
-            if hasattr(self, 'fault_history'):
-                self._persist_fault(self.health.fault)
+        self.health.trip(reason)
+        self._persist_fault(self.health.fault)
         self.state.pop('holdKind', None)
         self.state.update(
             phase='ERROR' if pf_block_error else 'BLOCKED',
@@ -668,8 +663,7 @@ class Resident(Guard):
             networkReleased=False,
             blockedAt=continuous(),
         )
-        if hasattr(self, 'connectivity'):
-            self.connectivity.invalidate()
+        self.connectivity.invalidate()
         self.cooldown.deadline = None
         self.leak_job = None
         self.proof_job = None
@@ -717,23 +711,20 @@ class Resident(Guard):
         """No proxy fault: block the machine, lock and freeze targets, recheck later (never kill)."""
         self.startup_browser_verified = False
         self._transient_frozen = False
-        if getattr(self, 'business_gateway', None):
+        if self.business_gateway:
             self.business_gateway.close_tunnels()
         with transition():
             (BASE / 'armed').touch(mode=0o600)
             self.fw.load(BLOCK)
-        if getattr(self, 'network_watcher', None):
-            self.network_watcher.stop()
-        if getattr(self, 'core_watcher', None):
-            self.core_watcher.stop()
+        self.network_watcher.stop()
+        self.core_watcher.stop()
         self._sync_keep_awake(force_off=True)
         self.gate.block()
         self.state['strictLaunchGateAvailable'] = True
         self.freeze()
         sleep_marker = RUN / 'sleep-trip'
         self.sleep_since = sleep_marker.stat().st_mtime - 1 if sleep_marker.exists() else time.time() - 1
-        if hasattr(self, 'connectivity'):
-            self.connectivity.invalidate()
+        self.connectivity.invalidate()
         self.cooldown.deadline = None
         self.leak_job = None
         self.proof_job = None
@@ -751,7 +742,7 @@ class Resident(Guard):
         self.emit('SLEEP_HELD_APPS_FROZEN' if kind == 'sleep' else 'NETWORK_HELD_APPS_FROZEN')
 
     def _lease_covered(self, seconds):
-        budget = getattr(self, 'lease_budget', None)
+        budget = self.lease_budget
         return budget.within(seconds) if budget else contextlib.nullcontext()
 
     def arm(self):
@@ -846,7 +837,7 @@ class Resident(Guard):
         """Before a start: follow the current Clash config while the selected nodes are unchanged."""
         if not self.bundle:
             return []
-        learner = getattr(self, 'learner', None)
+        learner = self.learner
         changes = refresh_bundle(self.bundle, learner.exclusive_map(self.m) if learner else None)
         if changes:
             atomic(BASE / 'configuration.json', self.bundle)
@@ -976,7 +967,7 @@ class Resident(Guard):
                 raise CheckFailure('exit', '出口检测线程被未返回的上一轮占用；故障位置未确定')
         elif now - self.last_probe > EXIT_PROBE_INTERVAL:
             clock = {'submitted': now}
-            pool = getattr(self, 'exit_pool', None) or self.pool
+            pool = self.exit_pool or self.pool
             self.ip_job = (pool.submit(self._started_probe, clock), clock)
 
     def verify_ordinary_connectivity(self):
@@ -1076,14 +1067,12 @@ class Resident(Guard):
 
     def pause(self):
         self.candidate = None
-        self.config_generation = getattr(self, 'config_generation', 0) + 1
+        self.config_generation = self.config_generation + 1
         self.config_error = None
         self.startup_browser_verified = False
         self._transient_frozen = False
-        if getattr(self, 'network_watcher', None):
-            self.network_watcher.stop()
-        if getattr(self, 'core_watcher', None):
-            self.core_watcher.stop()
+        self.network_watcher.stop()
+        self.core_watcher.stop()
         self._sync_keep_awake(force_off=True)
         if (BASE / 'armed').exists():
             with transition():
@@ -1096,8 +1085,7 @@ class Resident(Guard):
         self.cooldown.deadline = None
         self.thaw()
         super().pause()
-        if getattr(self, 'health', None):
-            self.health.active = False
+        self.health.active = False
         self.cooldown.deadline = None
         self.leak_job = None
         self.proof_job = None
@@ -1108,17 +1096,16 @@ class Resident(Guard):
         self.state.pop('gateError', None)
         (RUN / 'sleep-trip').unlink(missing_ok=True)
         (RUN / 'wake-at').unlink(missing_ok=True)
-        if hasattr(self, '_status_lock') and hasattr(self, 'events'):
-            self.publish_status_cache()
+        self.publish_status_cache()
 
     def check_structure(self, force=False):
         now = continuous()
         # The physical network is checked first: a Wi-Fi switch also disturbs TUN routes for a
         # moment, and that must be classified as an environment change (hold), not a proxy fault.
-        watcher = getattr(self, 'network_watcher', None)
+        watcher = self.network_watcher
         net_changed = watcher.consume_change() if watcher else False
         interval = NETWORK_POLL_ACTIVE_INTERVAL if (watcher and watcher.active) else NETWORK_POLL_FALLBACK_INTERVAL
-        if force or net_changed or now - getattr(self, 'last_network_check', -2.0) >= interval:
+        if force or net_changed or now - self.last_network_check >= interval:
             def network_check():
                 try:
                     policy = physical_network(self.m['interface'])
@@ -1266,7 +1253,7 @@ class Resident(Guard):
         self.observed_leaks()
         if not self.state['leaks']['ok']:
             raise RuntimeError('wake leak canary escaped')
-        if network_changed or not getattr(self, 'browser_evidence_valid', False):
+        if network_changed or not self.browser_evidence_valid:
             self.health.record('privacy', detail='独立隔离 Chrome 实例未改动日常浏览器策略')
             self._run_chrome_self_check(wake=True)
         else:
@@ -1388,7 +1375,7 @@ class Resident(Guard):
             # Read-only diagnostics: profiles this daemon for a bounded time, changes nothing.
             if set(obj) != {'action', 'seconds'}:
                 raise ValueError('unexpected request parameters')
-            current = getattr(self, 'self_profile', None)
+            current = self.self_profile
             if current is not None and current.result is None:
                 raise RuntimeError('剖析进行中')
             self.self_profile = SelfProfile(obj['seconds'])
@@ -1396,7 +1383,7 @@ class Resident(Guard):
         if name == 'profile-result':
             if set(obj) != {'action'}:
                 raise ValueError('unexpected request parameters')
-            current = getattr(self, 'self_profile', None)
+            current = self.self_profile
             if current is None:
                 return {'profile': 'none'}
             return {'profile': 'done', **current.result} if current.result else {'profile': 'running'}
@@ -1435,7 +1422,7 @@ class Resident(Guard):
         if name == 'fault-history':
             if set(obj) != {'action'}:
                 raise ValueError('unexpected request parameters')
-            return {'faults': list(getattr(self, 'fault_history', []))}
+            return {'faults': list(self.fault_history)}
         if name == 'export-diagnostics':
             if set(obj) != {'action'}:
                 raise ValueError('unexpected request parameters')
@@ -1467,7 +1454,7 @@ class Resident(Guard):
         elif name == 'trip':
             self.trip('手动故障实验')
         elif name in ('fault-fixed-core', 'fault-tun', 'fault-main-core'):
-            if os.environ.get('ROUTEGUARD_ENABLE_FAULT_INJECTION') != '1' and not getattr(self, 'allow_fault_injection', False):
+            if os.environ.get('ROUTEGUARD_ENABLE_FAULT_INJECTION') != '1' and not self.allow_fault_injection:
                 raise ValueError('fault injection is disabled in production service')
             if self.state['phase'] != 'GUARDED':
                 raise RuntimeError('not guarded')
@@ -1525,10 +1512,10 @@ class Resident(Guard):
 
     def poll_domain_learning(self):
         """Observation only: it never changes rules or protection state."""
-        learner = getattr(self, 'learner', None)
+        learner = self.learner
         if learner is None or not self.m.get('apps'):
             return
-        job = getattr(self, 'learn_job', None)
+        job = self.learn_job
         if job is not None:
             if not job.done():
                 return
@@ -1539,17 +1526,17 @@ class Resident(Guard):
             else:
                 self.state['learningError'] = '网域学习暂时无法读取 Clash 连接：' + str(error)[:160]
         now = continuous()
-        if self.state.get('phase') in ('PAUSED', 'GUARDED') and now - getattr(self, 'last_learn', 0.0) >= DOMAIN_LEARN_INTERVAL:
+        if self.state.get('phase') in ('PAUSED', 'GUARDED') and now - self.last_learn >= DOMAIN_LEARN_INTERVAL:
             self.last_learn = now
             self.learn_job = self.pool.submit(self._learn_once)
 
     def observed_delegate_host(self, owner, host):
-        learner = getattr(self, 'learner', None)
+        learner = self.learner
         if learner and learner.record(owner, host):
             learner.save()
 
     def domain_status(self):
-        learner = getattr(self, 'learner', None)
+        learner = self.learner
         if learner is None:
             return {}
         apps = [a['path'] for a in self.m.get('apps', [])]
@@ -1559,23 +1546,23 @@ class Resident(Guard):
         }
 
     def tick(self):
-        profile = getattr(self, 'self_profile', None)
+        profile = self.self_profile
         if profile is not None and profile.due():
             profile.finish()
         self.poll_configuration()
         self.poll_domain_learning()
-        if hasattr(self, 'connectivity') and self.connectivity.poll():
+        if self.connectivity.poll():
             self.state['networkRestored'] = self.connectivity.value['status'] == 'passed'
             self.emit('ORDINARY_CONNECTIVITY_CHECKED', result=self.connectivity.value)
 
         now = continuous()
-        if hasattr(self, '_status_lock') and hasattr(self, 'events') and now - getattr(self, 'last_status_refresh', 0.0) >= STATUS_CACHE_INTERVAL:
+        if now - self.last_status_refresh >= STATUS_CACHE_INTERVAL:
             self.publish_status_cache()
             self.last_status_refresh = now
 
         phase = self.state['phase']
         if phase == 'PAUSED':
-            if getattr(self, 'bundle', None) and now - getattr(self, 'last_start_readiness', -START_READINESS_INTERVAL) >= START_READINESS_INTERVAL:
+            if self.bundle and now - self.last_start_readiness >= START_READINESS_INTERVAL:
                 self.last_start_readiness = now
                 self.check_start_readiness()
             return
@@ -1583,7 +1570,7 @@ class Resident(Guard):
             # Terminal until the user pauses, but never unguarded. The lease is deliberately not
             # refreshed: if BLOCK cannot be verified, the fence marker stays and SleepFence keeps
             # re-applying BLOCK independently; once verified, the marker goes and it stops.
-            if (BASE / 'armed').exists() and now - getattr(self, 'last_structure', 0.0) >= STRUCTURE_CHECK_INTERVAL:
+            if (BASE / 'armed').exists() and now - self.last_structure >= STRUCTURE_CHECK_INTERVAL:
                 self.last_structure = now
                 if self.fw.healthy(BLOCK):
                     self.fw.fence_marker.unlink(missing_ok=True)
@@ -1600,15 +1587,14 @@ class Resident(Guard):
             self.state['launchProof'] = self.checked('launch-proof', self.proof_job.result)
             self.proof_job = None
             self.last_proof = now
-            if getattr(self, 'health', None):
-                self.health.record('launch-proof', detail='已匹配执行拒绝事件的进程、路径和文件哈希')
+            self.health.record('launch-proof', detail='已匹配执行拒绝事件的进程、路径和文件哈希')
             self.gate.lastEvidence = self.state['launchProof']
             self.gate.proofAt = time.monotonic()
 
         if (
             phase in ('GUARDED', 'COOLDOWN', 'WAITING_FOR_CORE', 'WAITING_FOR_NETWORK', 'ORDINARY_LOCKED')
             and not self.proof_job
-            and now - getattr(self, 'last_proof', 0.0) > 10
+            and now - self.last_proof > 10
         ):
             def prove():
                 gate = LaunchGate(self.m)
@@ -1619,13 +1605,13 @@ class Resident(Guard):
 
         if phase == 'GUARDED':
             # Tiered structural check (every 1.5s or immediately on OS network notification).
-            watcher = getattr(self, 'network_watcher', None)
-            core_watcher = getattr(self, 'core_watcher', None)
+            watcher = self.network_watcher
+            core_watcher = self.core_watcher
             if core_watcher and core_watcher.consume_exit():
                 raise CheckFailure('main-core', 'Clash 主核心进程已意外退出')
-            if (watcher and watcher.changed.is_set()) or now - getattr(self, 'last_structure', 0.0) >= STRUCTURE_CHECK_INTERVAL:
+            if (watcher and watcher.changed.is_set()) or now - self.last_structure >= STRUCTURE_CHECK_INTERVAL:
                 self.check_structure()
-            if now - getattr(self, 'last_security', 0.0) > SECURITY_CHECK_INTERVAL:
+            if now - self.last_security > SECURITY_CHECK_INTERVAL:
                 self.gatecheck(False, proof=False)
                 self.last_security = continuous()
             if self.inventory_job:
@@ -1636,7 +1622,7 @@ class Resident(Guard):
                     self.last_inventory = now
                 elif now - started > 45:
                     raise CheckFailure('integrity', '应用完整性检查超时')
-            elif now - getattr(self, 'last_inventory', 0.0) > 15:
+            elif now - self.last_inventory > 15:
                 self.inventory_job = (self.pool.submit(self.gate.unchanged), now)
 
             if self.warm_job and self.warm_job.done():
@@ -1650,7 +1636,7 @@ class Resident(Guard):
                     self.state['dnsWarmup'] = 'ready'
                 self.warm_job = None
                 self.last_warm = now
-            if not self.warm_job and now - getattr(self, 'last_warm', 0.0) > 5 and self.gateway.resolve.needs_refresh(EXIT_PROBE_HOSTS):
+            if not self.warm_job and now - self.last_warm > 5 and self.gateway.resolve.needs_refresh(EXIT_PROBE_HOSTS):
                 self.warm_job = self.pool.submit(self.warm_probe_dns, True)
 
             self.poll_exit_probe(now)
@@ -1662,27 +1648,27 @@ class Resident(Guard):
                 self.observed_leaks()
                 if not result['ok']:
                     raise RuntimeError('物理出口泄漏探针发现放行')
-            if not self.leak_job and now - getattr(self, 'last_leak', 0.0) > LEAK_PROBE_INTERVAL:
+            if not self.leak_job and now - self.last_leak > LEAK_PROBE_INTERVAL:
                 self.leak_job = self.pool.submit(probes, self.m)
                 self.last_leak = now
 
-            idle_minutes = getattr(self, 'idle_exit_minutes', 0)
-            if idle_minutes > 0 and now - getattr(self, 'last_idle_check', 0.0) >= IDLE_CHECK_INTERVAL:
+            idle_minutes = self.idle_exit_minutes
+            if idle_minutes > 0 and now - self.last_idle_check >= IDLE_CHECK_INTERVAL:
                 self.last_idle_check = now
-                awake_elapsed = max(0.0, now - getattr(self, 'idle_baseline_continuous', now))
+                awake_elapsed = max(0.0, now - self.idle_baseline_continuous)
                 if awake_elapsed >= idle_minutes * 60 and protected_processes(self.m):
                     idle = self.idle_seconds(now)
                     if idle is not None and min(idle, awake_elapsed) >= idle_minutes * 60:
                         raise RuntimeError(f'超过 {idle_minutes} 分钟无操作，已自动阻断并清退受保护应用')
 
         elif phase in ('COOLDOWN', 'BLOCKED'):
-            if now - getattr(self, 'last_structure', 0.0) >= STRUCTURE_CHECK_INTERVAL:
+            if now - self.last_structure >= STRUCTURE_CHECK_INTERVAL:
                 if not self.fw.healthy(BLOCK):
                     self.fw.load(BLOCK)
                 self.last_structure = now
             if self.handle_locked_launch():
                 return
-            if now - getattr(self, 'last_security', 0.0) > 3:
+            if now - self.last_security > 3:
                 try:
                     self.gatecheck(True, proof=False)
                 except Exception as exc:
@@ -1703,32 +1689,32 @@ class Resident(Guard):
         elif phase == 'ORDINARY_LOCKED':
             if self.handle_locked_launch(ordinary=True):
                 return
-            if now - getattr(self, 'last_security', 0.0) > 2:
+            if now - self.last_security > 2:
                 self.gatecheck(True, proof=False)
                 self.last_security = continuous()
 
         elif phase in ('WAITING_FOR_CORE', 'WAITING_FOR_NETWORK'):
-            if now - getattr(self, 'last_structure', 0.0) >= STRUCTURE_CHECK_INTERVAL:
+            if now - self.last_structure >= STRUCTURE_CHECK_INTERVAL:
                 if not self.fw.healthy(BLOCK):
                     raise RuntimeError('等待主核心或网络期间阻断规则异常')
                 self.last_structure = now
             if protected_processes(self.m):
                 raise RuntimeError('等待恢复期间受保护应用意外运行')
-            if now - getattr(self, 'last_security', 0.0) > 2:
+            if now - self.last_security > 2:
                 self.last_security = now
                 self.restore_ordinary()
 
         elif phase == 'SLEEP_HOLD':
-            if now - getattr(self, 'last_structure', 0.0) >= STRUCTURE_CHECK_INTERVAL:
+            if now - self.last_structure >= STRUCTURE_CHECK_INTERVAL:
                 if not self.fw.healthy(BLOCK):
                     self.fw.load(BLOCK)
                 self.last_structure = now
-            if now - getattr(self, 'last_wake_check', 0.0) > 1:
+            if now - self.last_wake_check > 1:
                 self.last_wake_check = now
                 if self.hold_ready():
                     self.recheck_hold()
 
-        if now - getattr(self, 'last_lease', 0.0) >= LEASE_INTERVAL:
+        if now - self.last_lease >= LEASE_INTERVAL:
             write_lease()
             self.last_lease = now
 

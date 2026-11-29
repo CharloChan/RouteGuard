@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock
 import resident
 from guard_service import LeaseBudget
 from resident import Resident
+from support import make_resident
 
 
 class LeaseBudgetTests(unittest.TestCase):
@@ -36,7 +37,7 @@ class LeaseBudgetTests(unittest.TestCase):
         )
         for outer, inner, args, seconds in cases:
             with self.subTest(step=outer):
-                r = Resident.__new__(Resident)
+                r = make_resident(self)
                 r.lease_budget = Mock()
                 r.lease_budget.within.return_value = MagicMock()
                 setattr(r, inner, Mock(return_value='done'))

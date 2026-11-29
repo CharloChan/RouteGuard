@@ -1,12 +1,12 @@
 """Paused-only configuration preparation. Secrets stay inside the daemon.
 Candidates are immutable snapshots, probed separately, and require explicit commit.
 """
-import copy,hashlib,ipaddress,json,os,re,secrets,socket,sys,tempfile,threading,time,urllib.parse
+import copy,hashlib,ipaddress,json,re,secrets,socket,sys,tempfile,threading,time,urllib.parse
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent/'vendor'))
 import yaml
 import stat
-from guardlib import BASE,EXIT_PROBE_HOSTS,RUN,active_physical_interface,api,cmd,atomic
+from guardlib import BASE,EXIT_PROBE_HOSTS,RUN,active_physical_interface,api,cmd
 from protected_apps import inspect_app,inventory,priority_rule_lines,catalog as app_catalog
 from ipv4_gateway import Gateway
 
@@ -226,10 +226,9 @@ class SourceValidationCache:
 
 def candidate_samples(manifest,gateway):
     # Use the same concrete gateway for DNS, traffic and per-request diagnostics.
-    from guard_service import Guard
-    g=object.__new__(Guard);g.gateway=gateway;g.m={**manifest,'gatewayPort':gateway.server_address[1]}
+    from guard_service import probe_exit
     for host in EXIT_PROBE_HOSTS:gateway.resolve(host)
-    return Guard.probe(g)
+    return probe_exit(gateway,gateway.server_address[1],None)
 def clean_node(n,name,address,role="front"):
     why=supported(n,role)
     if why:raise ValueError(why)

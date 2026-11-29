@@ -13,7 +13,6 @@ import json
 import os
 import queue
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -31,21 +30,16 @@ from guardlib import (
     PF,
     RUN,
     Firewall,
-    NetworkNotReady,
     PowerInterruption,
     ProcessWatch,
     api,
     atomic,
     cmd,
-    close_protected_connections,
     connections,
     continuous,
-    current_dhcp,
     fence_rules,
-    physical_network,
     processes,
     protected_processes,
-    stop_protected_apps,
     EXIT_PROBES,
     parse_probe_ip,
 )
@@ -165,10 +159,99 @@ def request(action, timeout=55, **params):
         return json.loads(data)
 
 
+def probe_connectivity_204(gateway_port, core_auth):
+    """Diagnostic-only check over the same fixed gateway when both IP services fail.
+    Distinguishes 'exit blocks the IP echo services' from 'proxy chain unreachable'; never authorizes traffic.
+    """
+    args = [
+        '/usr/bin/curl',
+        '-q',
+        '-sS',
+        '--max-time',
+        '4',
+        '--noproxy',
+        '',
+        '--proxy',
+        f'socks5h://127.0.0.1:{gateway_port}',
+        '--output',
+        '/dev/null',
+        '--write-out',
+        '%{http_code}',
+        'https://www.gstatic.com/generate_204',
+    ]
+    if core_auth:
+        args += ['--proxy-user', core_auth]
+    try:
+        p = cmd(args, timeout=5, check=False)
+        return p.returncode == 0 and p.stdout.strip() == '204'
+    except Exception:
+        return False
+
+def probe_exit(gateway, gateway_port, core_auth):
+    """One round over both IP services through the fixed gateway, with its per-request trace."""
+    def one(url):
+        started = time.monotonic()
+        started_at = time.time()
+        args = [
+            '/usr/bin/curl',
+            '-q',
+            '-fsS',
+            '--max-time',
+            '5',
+            '--max-filesize',
+            '16384',
+            '--noproxy',
+            '',
+            '--proxy',
+            f'socks5h://127.0.0.1:{gateway_port}',
+            '--write-out',
+            '\n__GUARD_METRICS__%{json}',
+            url,
+        ]
+        if core_auth:
+            args += ['--proxy-user', core_auth]
+        p = cmd(args, timeout=6, check=False)
+        body, _, raw_metrics = p.stdout.partition('\n__GUARD_METRICS__')
+        ip = None
+        try:
+            metrics = json.loads(raw_metrics)
+        except ValueError:
+            metrics = {}
+        if p.returncode == 0:
+            ip = parse_probe_ip(body)
+        trace = gateway.trace.snapshot(started)
+        host = next(h for u, h in EXIT_PROBES if u == url)
+        trace['unidentified'] = [r for r in trace['requests'] if 'host' not in r]
+        trace['requests'] = [r for r in trace['requests'] if r.get('host') == host]
+        return {
+            'service': url,
+            'ip': ip,
+            'code': p.returncode,
+            'error': p.stderr[-200:],
+            'startedAt': started_at,
+            'finishedAt': time.time(),
+            'gatewayTrace': trace,
+            'timing': {k: metrics.get(k) for k in ('time_connect', 'time_appconnect', 'time_starttransfer', 'time_total')},
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(one, [url for url, _ in EXIT_PROBES]))
+    if results and not any(r.get('code') == 0 and r.get('ip') for r in results):
+        c204 = probe_connectivity_204(gateway_port, core_auth)
+        for r in results:
+            r['connectivity204'] = c204
+    return results
+
+
 class Guard:
     """Shared base providing IPC transport, sidecar lifecycle, probing, and atomic restore."""
 
     def __init__(self):
+        from configuration import SourceValidationCache
+
+        self._pid_cache = None
+        self.source_validation_cache = SourceValidationCache()
+        self.power_watch = ProcessWatch(BASE / 'SleepFence')
         config_file = BASE / 'configuration.json'
         self.bundle = json.loads(config_file.read_text()) if config_file.exists() else None
         self.m = self.bundle['manifest'] if self.bundle else json.loads((BASE / 'manifest.json').read_text())
@@ -220,7 +303,7 @@ class Guard:
     def _protected_pids(self):
         # Display only (the published snapshot); protection decisions always scan live.
         now = continuous()
-        cached = getattr(self, '_pid_cache', None)
+        cached = self._pid_cache
         if cached is None or now - cached[0] >= STATUS_PID_REFRESH:
             cached = (now, list(protected_processes(self.m)))
             self._pid_cache = cached
@@ -277,12 +360,11 @@ class Guard:
         self.gateway = Gateway(
             self.m['gatewayPort'],
             self.m['sidecarPort'],
-            auth=getattr(self, 'core_auth', None),
+            auth=self.core_auth,
             trace_probes=True,
         )
         threading.Thread(target=self.gateway.serve_forever, daemon=True).start()
-        if hasattr(self, 'start_business_gateway'):
-            self.start_business_gateway()
+        self.start_business_gateway()
 
         self.overlay = True
         write_lease()
@@ -293,37 +375,15 @@ class Guard:
         )
         api(self.m, '/configs?force=true', 'PUT', {'payload': payload_text})
 
-    def trip(self, reason):
-        start = continuous()
-        with transition():
-            (BASE / 'armed').touch(mode=0o600)
-            self.fw.load(BLOCK)
-        if reason == 'sleep':
-            self.state.update(phase='SLEEP_HOLD', reason='SLEEP_PENDING_RECHECK', blockedAt=continuous())
-            self.emit('SLEEP_HELD')
-            return
-        self.state.update(phase='BLOCKED', reason=str(reason), blockedAt=continuous())
-        killed = stop_protected_apps(self.m)
-        self.state['apps'] = killed
-        self.emit('TRIPPED', reason=str(reason), blockThenKillMs=round((continuous() - start) * 1000), **killed)
-
     def baseline_unchanged(self):
-        from configuration import SourceValidationCache
-
-        if not hasattr(self, 'source_validation_cache'):
-            self.source_validation_cache = SourceValidationCache()
         self.state['sourceValidation'] = self.source_validation_cache.check(self.m)
 
-    def observed_delegate_host(self, owner, host):
-        """Hook for the resident's domain learner; the base service does not learn."""
-
     def checked(self, key, fn, detail=''):
-        health = getattr(self, 'health', None)
+        health = self.health
         return health.run(key, fn, detail) if health else fn()
 
     def observed_samples(self, samples):
-        if getattr(self, 'health', None):
-            self.health.samples(samples, self.m['expectedIP'])
+        self.health.samples(samples, self.m['expectedIP'])
 
     def check_power_interlock(self):
         marker = RUN / 'sleep-trip'
@@ -347,8 +407,6 @@ class Guard:
             lambda: require(self.core and self.core.poll() is None, 'fixed core unavailable'),
             '固定链路核心进程存在',
         )
-        if not hasattr(self, 'power_watch'):
-            self.power_watch = ProcessWatch(BASE / 'SleepFence')
         self.checked('power', self.power_watch.check, '独立睡眠守护进程存在')
         self.checked('configuration', self.baseline_unchanged, '主配置、规则与所选节点一致')
         cfg = self.checked('main-core', lambda: api(self.m, '/configs'), 'Clash 本机控制接口响应正常')
@@ -404,87 +462,8 @@ class Guard:
         self.checked('chain', chain_check, '落地绑定指定前置；不代表逐跳独立连通性检测')
         return {'configs': cfg, 'rules': rules}
 
-    def probe_connectivity_204(self):
-        """Diagnostic-only check over the same fixed gateway when both IP services fail.
-        Distinguishes 'exit blocks the IP echo services' from 'proxy chain unreachable'; never authorizes traffic.
-        """
-        args = [
-            '/usr/bin/curl',
-            '-q',
-            '-sS',
-            '--max-time',
-            '4',
-            '--noproxy',
-            '',
-            '--proxy',
-            f'socks5h://127.0.0.1:{self.m["gatewayPort"]}',
-            '--output',
-            '/dev/null',
-            '--write-out',
-            '%{http_code}',
-            'https://www.gstatic.com/generate_204',
-        ]
-        if getattr(self, 'core_auth', None):
-            args += ['--proxy-user', self.core_auth]
-        try:
-            p = cmd(args, timeout=5, check=False)
-            return p.returncode == 0 and p.stdout.strip() == '204'
-        except Exception:
-            return False
-
     def probe(self):
-        def one(url):
-            started = time.monotonic()
-            started_at = time.time()
-            args = [
-                '/usr/bin/curl',
-                '-q',
-                '-fsS',
-                '--max-time',
-                '5',
-                '--max-filesize',
-                '16384',
-                '--noproxy',
-                '',
-                '--proxy',
-                f'socks5h://127.0.0.1:{self.m["gatewayPort"]}',
-                '--write-out',
-                '\n__GUARD_METRICS__%{json}',
-                url,
-            ]
-            if getattr(self, 'core_auth', None):
-                args += ['--proxy-user', self.core_auth]
-            p = cmd(args, timeout=6, check=False)
-            body, _, raw_metrics = p.stdout.partition('\n__GUARD_METRICS__')
-            ip = None
-            try:
-                metrics = json.loads(raw_metrics)
-            except ValueError:
-                metrics = {}
-            if p.returncode == 0:
-                ip = parse_probe_ip(body)
-            trace = self.gateway.trace.snapshot(started)
-            host = next(h for u, h in EXIT_PROBES if u == url)
-            trace['unidentified'] = [r for r in trace['requests'] if 'host' not in r]
-            trace['requests'] = [r for r in trace['requests'] if r.get('host') == host]
-            return {
-                'service': url,
-                'ip': ip,
-                'code': p.returncode,
-                'error': p.stderr[-200:],
-                'startedAt': started_at,
-                'finishedAt': time.time(),
-                'gatewayTrace': trace,
-                'timing': {k: metrics.get(k) for k in ('time_connect', 'time_appconnect', 'time_starttransfer', 'time_total')},
-            }
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(one, [url for url, _ in EXIT_PROBES]))
-        if results and not any(r.get('code') == 0 and r.get('ip') for r in results):
-            c204 = self.probe_connectivity_204()
-            for r in results:
-                r['connectivity204'] = c204
-        return results
+        return probe_exit(self.gateway, self.m['gatewayPort'], self.core_auth)
 
     def restore_chain(self):
         if self.overlay:
@@ -503,12 +482,6 @@ class Guard:
             cmd(['/usr/bin/killall', '-HUP', 'mDNSResponder'], check=False)
         self.close_chain()
 
-    def verify_ordinary_connectivity(self):
-        from connectivity import check
-
-        result = check()
-        self.state.update(ordinaryConnectivity=result, networkRestored=result['status'] == 'passed')
-
     def restoration_ready(self):
         if not self.overlay:
             return True
@@ -521,7 +494,7 @@ class Guard:
         return True
 
     def release_and_restore(self, release):
-        monitor = getattr(self, 'connectivity', None)
+        monitor = self.connectivity
         if monitor:
             monitor.invalidate()
         with transition():

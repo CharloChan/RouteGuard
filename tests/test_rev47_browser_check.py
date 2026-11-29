@@ -12,6 +12,7 @@ import chrome_probe
 from chrome_probe import BrowserInconclusive, DNSWitness, validate_probe_report
 from health import CheckFailure, Health
 from resident import Resident
+from support import make_resident
 
 NONCE = 'n' * 32
 GOOD = {
@@ -162,7 +163,7 @@ class ProxyCloseTests(unittest.TestCase):
 
 class ResidentRecheckTests(unittest.TestCase):
     def resident(self, *outcomes):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.m = {'uid': 501, 'gid': 20, 'sidecarPort': 17890}
         r.core_auth = 'guard:x'
         r.state = {}

@@ -11,6 +11,7 @@ import delegates
 import test_configuration as fixtures
 from domain_learning import RETENTION_SECONDS, DomainLearner
 from protected_apps import priority_rule_lines, service_domains
+from support import make_resident
 
 APP = '/Applications/X.app'
 M = {'user': 'u', 'home': '/Users/u', 'apps': [{'path': APP, 'name': 'X', 'matchPrefix': APP + '/Contents/'}]}
@@ -135,9 +136,8 @@ class DelegateEnforcementTests(unittest.TestCase):
     def guard(self, conns, sockets):
         from guard_service import Guard
 
-        g = Guard.__new__(Guard)
+        g = make_resident(self)
         g.m = {**M, 'tun': 'utun9', 'expectedIP': '1.1.1.1'}
-        g.health = None
         g.fw = Mock()
         g.core = Mock()
         g.core.poll.return_value = None
@@ -160,7 +160,9 @@ class DelegateEnforcementTests(unittest.TestCase):
         for p in self.patches:
             p.start()
         try:
-            return g.check_structure()
+            from guard_service import Guard
+
+            return Guard.check_structure(g)
         finally:
             for p in self.patches:
                 p.stop()
@@ -185,7 +187,7 @@ class LearningScheduleTests(unittest.TestCase):
     def resident(self, phase):
         from resident import Resident
 
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': phase}
         r.m = M
         r.learner = Mock()

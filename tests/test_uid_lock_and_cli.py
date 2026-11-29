@@ -16,6 +16,7 @@ import configuration
 import guardlib
 import network_watch
 import protected_apps
+from support import make_resident
 
 
 class UidLockAndDnsPreservationTests(unittest.TestCase):
@@ -218,7 +219,7 @@ class NativeCliProtectionTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
-            r = resident.Resident.__new__(resident.Resident)
+            r = make_resident(self)
             r.sleep_since = 1000.0
             r.m = {'interface': 'en0'}
             with patch('resident.RUN', run_dir):

@@ -5,6 +5,7 @@ import configuration as c
 from protected_apps import matches,regexes
 from resident import Resident
 from leak_checks import priority_rules_ok
+from support import make_resident
 
 class ConfigurationTests(unittest.TestCase):
     def test_yaml_rejects_aliases_duplicates_and_object_constructors(self):
@@ -35,7 +36,7 @@ class ConfigurationTests(unittest.TestCase):
         for node,iface in [('Front','en0'),('Exit','utun4')]:
             with self.assertRaises(ValueError):c.build_bundle(self.manifest(),self.source(),self.node('Front'),self.node(node),[{'path':'/Applications/A.app'}],'1.1.1.1','8.8.8.8',{'tun':{'enable':True,'device':'utun1'}},iface)
     def fake(self):
-        g=Resident.__new__(Resident);g.startup_browser_verified=False;g.browser_release=None;g.state={'phase':'PAUSED'};g.config_generation=1;g.config_job=None;g.config_error=None;g.candidate=None;g.emit=Mock();g.status=Mock(return_value={'phase':'PAUSED'});g.m={};g.gate=Mock();g.gate.owned.return_value=[]
+        g=make_resident(self);g.startup_browser_verified=False;g.browser_release=None;g.state={'phase':'PAUSED'};g.config_generation=1;g.config_job=None;g.config_error=None;g.candidate=None;g.emit=Mock();g.status=Mock(return_value={'phase':'PAUSED'});g.m={};g.gate=Mock();g.gate.owned.return_value=[]
         return g
     def test_configuration_writes_refused_in_every_active_state(self):
         for phase in ['GUARDED','COOLDOWN','ORDINARY_LOCKED','SLEEP_HOLD','CHECKING','ERROR']:

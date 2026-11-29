@@ -9,11 +9,12 @@ import resident
 from guardlib import PowerInterruption
 from health import Health
 from network_watch import NetworkWatcher
+from support import make_resident
 
 
 class PowerInterruptionTests(unittest.TestCase):
     def _fixture(self, phase='GUARDED'):
-        g = object.__new__(resident.Resident)
+        g = make_resident(self)
         g.m = {
             'interface': 'en0',
             'tun': 'utun4',

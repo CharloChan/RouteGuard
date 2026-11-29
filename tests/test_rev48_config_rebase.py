@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import configuration as c
 from health import Health
 from resident import Resident
+from support import make_resident
 
 APP = {'path': '/Applications/Business.app', 'name': 'Business', 'kind': 'app', 'bundleID': 'b', 'teamID': 'T',
        'executable': '/Applications/Business.app/Contents/MacOS/Business'}
@@ -85,7 +86,7 @@ class ArmPersistenceTests(RebaseFixture):
     def test_rebased_bundle_is_saved_without_this_starts_credentials(self):
         self.config['rules'].insert(0, 'DOMAIN-SUFFIX,example.cn,DIRECT')
         self.write()
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.bundle = self.bundle
         r.m = self.bundle['manifest']
         r.state = {'phase': 'PAUSED'}
@@ -114,7 +115,7 @@ class ArmPersistenceTests(RebaseFixture):
 
 class StrictWhileProtectingTests(RebaseFixture):
     def test_rule_change_with_the_same_nodes_is_still_a_fault_while_protecting(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.m = self.bundle['manifest']
         r.state = {}
         r.baseline_unchanged()
@@ -126,7 +127,7 @@ class StrictWhileProtectingTests(RebaseFixture):
 
 class PausedReadinessTests(RebaseFixture):
     def paused(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.bundle = self.bundle
         r.m = self.bundle['manifest']
         r.state = {'phase': 'PAUSED'}
@@ -189,7 +190,7 @@ class ArmOrderTests(RebaseFixture):
     def test_changed_node_fails_the_start_on_the_configuration_check(self):
         self.config['proxies'][1]['password'] = 'rotated'
         self.write()
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.bundle = self.bundle
         r.m = self.bundle['manifest']
         r.state = {'phase': 'PAUSED'}

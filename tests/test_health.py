@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch
 from health import Health,CheckFailure
+from support import make_resident
 
 class HealthTests(unittest.TestCase):
     def fresh(self):
@@ -44,9 +45,9 @@ class HealthTests(unittest.TestCase):
         from unittest.mock import Mock
         import tempfile
         from pathlib import Path
-        g=Guard.__new__(Guard);g.health=self.fresh();g.m={};g.fw=Mock();g.fw.healthy.return_value=True;g.core=Mock();g.core.poll.return_value=1
+        g=make_resident(self);g.health=self.fresh();g.m={};g.fw=Mock();g.fw.healthy.return_value=True;g.core=Mock();g.core.poll.return_value=1
         with tempfile.TemporaryDirectory() as folder,patch('guard_service.RUN',Path(folder)),patch('guard_service.transition'),patch('guard_service.fence_rules',return_value='rules'),patch('guard_service.api') as api:
-            with self.assertRaises(CheckFailure) as result:g.check_structure()
+            with self.assertRaises(CheckFailure) as result:Guard.check_structure(g)
         self.assertEqual(result.exception.check,'core');self.assertEqual(g.health.rows['firewall']['status'],'passed');api.assert_not_called()
     def test_exit_needs_one_confirmation_and_no_contradiction(self):
         h=self.fresh()

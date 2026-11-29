@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from resident import Resident
 from self_profile import SelfProfile
+from support import make_resident
 
 
 class SelfProfileTests(unittest.TestCase):
@@ -35,7 +36,7 @@ class SelfProfileTests(unittest.TestCase):
         self.assertFalse(p.due())
 
     def test_actions_start_report_and_finish_from_tick(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': 'PAUSED'}
         r.m = {}
         r.config_job = None

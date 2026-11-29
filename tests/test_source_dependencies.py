@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import Mock,patch
 import configuration as c
 from ipv4_gateway import Gateway
+from support import make_resident
 
 class SourceDependencyTests(unittest.TestCase):
     def setUp(self):
@@ -61,7 +62,7 @@ class SourceDependencyTests(unittest.TestCase):
         self.assertTrue(all('gatewayTrace' in s for s in samples))
     def test_installed_guard_entry_uses_scoped_validation_without_rebaselining(self):
         from guard_service import Guard
-        g=Guard.__new__(Guard);g.m=copy.deepcopy(self.m);g.state={}
+        g=make_resident(self);g.m=copy.deepcopy(self.m);g.state={}
         self.external[0]['password']='rotated';self.write();before=copy.deepcopy(g.m)
         g.baseline_unchanged()
         self.assertTrue(g.state['sourceValidation']['selectedNodesMatch']);self.assertEqual(g.m,before)

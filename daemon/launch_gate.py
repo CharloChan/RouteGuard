@@ -19,7 +19,7 @@ FILEINFO_BATCH = 6
 
 class LaunchGate:
     def __init__(self,m):
-        self.m=m;self.proofAt=None;self.heartbeat=None;self.journal=BASE/'owned-santa-rules.json';self.catalog=BASE/'protected-executables.json'
+        self.m=m;self.proofAt=None;self.lastEvidence=None;self.heartbeat=None;self.journal=BASE/'owned-santa-rules.json';self.catalog=BASE/'protected-executables.json'
         self._inventory_stat=None;self._last_full_inventory=0.0
     def cli(self,*args):return cmd([str(CTL),*args],timeout=8).stdout
     def available(self):

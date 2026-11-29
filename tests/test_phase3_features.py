@@ -14,11 +14,12 @@ from unittest.mock import Mock, patch
 import network_watch
 import resident
 from health import CheckFailure, Health
+from support import make_resident
 
 
 class Phase3FeatureTests(unittest.TestCase):
     def _resident(self, phase='PAUSED'):
-        r = object.__new__(resident.Resident)
+        r = make_resident(self)
         r.m = {
             'interface': 'en0',
             'tun': 'utun4',

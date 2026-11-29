@@ -4,6 +4,7 @@ from unittest.mock import Mock,patch
 import guardlib as g
 from boot_runtime import prepare_runtime
 from resident import Resident
+from support import make_resident
 BOOT='11111111-1111-1111-1111-111111111111'
 OLD='22222222-2222-2222-2222-222222222222'
 class BootTests(unittest.TestCase):
@@ -68,7 +69,11 @@ class BootTests(unittest.TestCase):
             fw=g.Firewall();fw.state.write_text(json.dumps({'token':'123','bootSession':OLD}));fw.release()
             self.assertNotIn([g.PF,'-X','123'],[c.args[0] for c in command.call_args_list])
     def test_resident_constructor_keeps_restart_gate_result(self):
-        with tempfile.TemporaryDirectory() as d,patch('resident.BASE',Path(d)),patch('guard_service.Guard.__init__',lambda self:setattr(self,'state',{'phase':'COOLDOWN','strictLaunchGateAvailable':True})):
-            (Path(d)/'manifest.json').write_text('{}');r=Resident()
-            self.assertTrue(r.state['strictLaunchGateAvailable']);r.pool.shutdown()
+        import guard_service
+        base_init=guard_service.Guard.__init__
+        def restarted(self):
+            base_init(self);self.state.update(phase='COOLDOWN',strictLaunchGateAvailable=True)
+        with patch('guard_service.Guard.__init__',restarted):
+            r=make_resident(self)
+        self.assertEqual((r.state['phase'],r.state['strictLaunchGateAvailable']),('COOLDOWN',True))
 if __name__=='__main__':unittest.main()

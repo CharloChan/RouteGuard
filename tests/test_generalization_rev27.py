@@ -12,6 +12,7 @@ import ipv4_gateway
 import leak_checks
 import protected_apps
 from resident import Resident
+from support import make_resident
 
 
 class NetworkGeneralizationTests(unittest.TestCase):
@@ -95,7 +96,7 @@ class CliAndAppGeneralizationTests(unittest.TestCase):
 
 class WakeGeneralizationTests(unittest.TestCase):
     def test_headless_remote_wake_allowed_while_darkwake_blocked(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.m = {'interface': 'en0'}
         r.sleep_since = 100.0
         with tempfile.TemporaryDirectory() as tmp:

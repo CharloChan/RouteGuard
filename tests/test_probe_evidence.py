@@ -3,6 +3,7 @@ from unittest.mock import Mock,patch
 from ipv4_gateway import Gateway,ProbeTrace,exact
 from resident import Resident
 from health import CheckFailure
+from support import make_resident
 
 class ProbeEvidenceTests(unittest.TestCase):
     def test_health_explains_stage_without_claiming_exit_changed(self):
@@ -64,32 +65,32 @@ class ProbeEvidenceTests(unittest.TestCase):
 
 class ProbeSchedulingTests(unittest.TestCase):
     def resident(self):
-        r=Resident.__new__(Resident);r.state={};r.m={'expectedIP':'24.249.30.21'};r.ip_job=None;r.last_probe=0;r.pool=Mock();r.probe=Mock();r.observed_samples=Mock();return r
+        r=make_resident(self);r.state={};r.m={'expectedIP':'24.249.30.21'};r.ip_job=None;r.last_probe=0;r.exit_pool=Mock();r.probe=Mock();r.observed_samples=Mock();return r
     def test_slow_round_never_overlaps_and_next_waits_from_completion(self):
         from resident import EXIT_PROBE_INTERVAL
-        r=self.resident();job=concurrent.futures.Future();r.pool.submit.return_value=job
+        r=self.resident();job=concurrent.futures.Future();r.exit_pool.submit.return_value=job
         t0=EXIT_PROBE_INTERVAL+1
         r.poll_exit_probe(t0)
         for at in (t0+1,t0+4,t0+7,t0+11):r.poll_exit_probe(at)
-        r.pool.submit.assert_called_once()
+        r.exit_pool.submit.assert_called_once()
         job.set_result([{'ip':'24.249.30.21'},{'ip':'24.249.30.21'}])
         with patch('resident.continuous',return_value=t0+11):r.poll_exit_probe(t0+11)
-        r.poll_exit_probe(t0+11+EXIT_PROBE_INTERVAL);r.pool.submit.assert_called_once()
-        r.pool.submit.return_value=concurrent.futures.Future();r.poll_exit_probe(t0+11+EXIT_PROBE_INTERVAL+0.1)
-        self.assertEqual(r.pool.submit.call_count,2)
+        r.poll_exit_probe(t0+11+EXIT_PROBE_INTERVAL);r.exit_pool.submit.assert_called_once()
+        r.exit_pool.submit.return_value=concurrent.futures.Future();r.poll_exit_probe(t0+11+EXIT_PROBE_INTERVAL+0.1)
+        self.assertEqual(r.exit_pool.submit.call_count,2)
     def test_stalled_or_failed_round_raises_without_submitting_retry(self):
         from resident import EXIT_PROBE_INTERVAL,EXIT_PROBE_HUNG_AFTER
         t0=EXIT_PROBE_INTERVAL+1
         # A hung round fails closed; a round that returns only timeouts goes to the bounded
         # freeze-and-verify step instead of retrying.
         for completed in (False,True):
-            r=self.resident();r._handle_transient_probe_timeout=Mock();job=concurrent.futures.Future();r.pool.submit.return_value=job;r.poll_exit_probe(t0)
+            r=self.resident();r._handle_transient_probe_timeout=Mock();job=concurrent.futures.Future();r.exit_pool.submit.return_value=job;r.poll_exit_probe(t0)
             r.ip_job[1]['started']=t0
             if completed:
                 job.set_result([{'ip':None}]);r.poll_exit_probe(t0+EXIT_PROBE_HUNG_AFTER+1)
                 r._handle_transient_probe_timeout.assert_called_once_with([{'ip':None}])
             else:
                 with self.assertRaises((RuntimeError,CheckFailure)):r.poll_exit_probe(t0+EXIT_PROBE_HUNG_AFTER+1)
-            r.pool.submit.assert_called_once()
+            r.exit_pool.submit.assert_called_once()
 
 if __name__=='__main__':unittest.main()

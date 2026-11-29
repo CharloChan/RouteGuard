@@ -17,13 +17,14 @@ from guardlib import BLOCK, EnvironmentChange, PowerInterruption
 from health import CheckFailure, Health
 from lifecycle import Cooldown
 from resident import TRANSITIONS, Resident
+from support import make_resident
 
 BOOT = '11111111-1111-1111-1111-111111111111'
 FENCE_PHASES = ('CHECKING', 'BROWSER_CHECKING', 'GUARDED', 'WAKE_CHECKING', 'WAKE_BROWSER_CHECKING')
 
 
-def bare(phase):
-    r = Resident.__new__(Resident)
+def bare(test, phase):
+    r = make_resident(test)
     r.state = {'phase': phase}
     r.emit = Mock()
     r.trip = Mock()
@@ -56,7 +57,7 @@ class TransitionTableTests(unittest.TestCase):
         for phase, outcomes in TRANSITIONS.items():
             for kind, error in events.items():
                 with self.subTest(phase=phase, kind=kind):
-                    r = bare(phase)
+                    r = bare(self, phase)
                     r.tick_failure(error)
                     expected = outcomes[kind]
                     self.assertEqual(r.hold.called, expected == 'hold')
@@ -65,14 +66,14 @@ class TransitionTableTests(unittest.TestCase):
                         r.hold.assert_called_once_with(kind)
 
     def test_lease_expiry_marker_is_a_fault_not_a_sleep(self):
-        r = bare('GUARDED')
+        r = bare(self, 'GUARDED')
         error = PowerInterruption('monitor-lease-expired')
         r.tick_failure(error)
         r.trip.assert_called_once_with(error)
         r.hold.assert_not_called()
 
     def test_failed_hold_escalates_to_trip(self):
-        r = bare('GUARDED')
+        r = bare(self, 'GUARDED')
         r.hold.side_effect = RuntimeError('PF refused')
         r.tick_failure(EnvironmentChange('wifi changed'))
         r.trip.assert_called_once()
@@ -80,7 +81,7 @@ class TransitionTableTests(unittest.TestCase):
 
 class ManualRecheckTests(unittest.TestCase):
     def guarded(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': 'GUARDED'}
         r.m = {'expectedIP': '1.1.1.1'}
         r.emit = Mock()
@@ -112,7 +113,7 @@ class OrdinaryLockedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             run = Path(d)
             (run / 'sleep-trip').write_text('sleep\n')
-            r = Resident.__new__(Resident)
+            r = make_resident(self)
             r.state = {'phase': 'ORDINARY_LOCKED'}
             r.config_job = None
             r.proof_job = None
@@ -127,7 +128,7 @@ class OrdinaryLockedTests(unittest.TestCase):
             r.handle_locked_launch.assert_called_once_with(ordinary=True)
 
     def test_denied_launch_while_ordinary_locked_releases_network_again(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': 'ORDINARY_LOCKED'}
         r.m = {'interface': 'en0'}
         r.cooldown = Cooldown(15)
@@ -156,7 +157,7 @@ class HoldRecheckTests(unittest.TestCase):
     POLICY = {'interface': 'en0', 'server': '192.168.0.1', 'network': '192.168.0.0/24'}
 
     def holding(self, browser_valid=True):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': 'SLEEP_HOLD', 'holdKind': 'sleep'}
         r.m = {'interface': 'en0', 'expectedIP': '1.1.1.1'}
         r.health = Health()
@@ -222,7 +223,7 @@ class HoldRecheckTests(unittest.TestCase):
         r.trip.assert_not_called()
 
     def test_network_hold_waits_only_for_physical_readiness(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': 'SLEEP_HOLD', 'holdKind': 'network'}
         r.m = {'interface': 'en0'}
         r.wake_ready = Mock(return_value=False)
@@ -301,7 +302,7 @@ class ExitVerificationTests(unittest.TestCase):
     WRONG = [{'service': 'ipify', 'ip': '9.9.9.9', 'code': 0}, {'service': 'cf', 'ip': None, 'code': 28}]
 
     def resident(self, *rounds):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': 'CHECKING'}
         r.m = {'expectedIP': '1.1.1.1'}
         r.emit = Mock()
@@ -344,12 +345,12 @@ if __name__ == '__main__':
 
 class GuardedSinceTests(unittest.TestCase):
     def test_entering_guarded_records_when_protection_started(self):
-        r = bare('BROWSER_CHECKING')
+        r = bare(self, 'BROWSER_CHECKING')
         r.check_structure = Mock()
         r.check_power_interlock = Mock()
         r.gate = Mock()
         r.network_watcher = Mock()
-        r.core_watcher = None
+        r.core_watcher = Mock()
         r._sync_keep_awake = Mock()
         r.m = {'interface': 'en0'}
         with patch('resident.transition'), patch('resident.time.time', return_value=1234.5):

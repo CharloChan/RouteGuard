@@ -2,12 +2,13 @@ import concurrent.futures,json,os,queue,socket,tempfile,threading,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from guard_service import Guard,ControlReply
+from support import make_resident
 
 class ControlTransportTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.path=str(Path(self.tmp.name)/'control')
         self.server=socket.socket(socket.AF_UNIX);self.server.bind(self.path);self.server.listen(32)
-        self.guard=Guard.__new__(Guard);self.guard.m={'uid':os.getuid()};self.guard.q=queue.Queue()
+        self.guard=make_resident(self);self.guard.m={'uid':os.getuid()};self.guard.q=queue.Queue()
         self.guard._status_lock=threading.Lock();self.guard._cached_status=None
         self.stop=threading.Event();self.listener=threading.Thread(target=self.guard.accept_controls,args=(self.server,self.stop));self.listener.start()
     def tearDown(self):

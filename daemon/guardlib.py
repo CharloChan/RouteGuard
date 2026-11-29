@@ -392,7 +392,7 @@ class Firewall:
         # misses a fence; remove it only after BLOCK has been verified below.
         if requested!=BLOCK:
             self.fence_marker.touch(mode=0o600)
-        if getattr(self,'maintenance',None):
+        if self.maintenance:
             maintenance=dhcp_rules(self.maintenance);rules=maintenance+rules
             # Repair the independent helper's copy after an interrupted publication/restart.
             block=maintenance+BLOCK;path=BASE/'block.pf'
@@ -419,7 +419,7 @@ class Firewall:
         if not re.search(r'^Status:\s+Enabled',cmd([PF,'-s','info']).stdout,re.M):return False
         self.preflight()
         actual=cmd([PF,'-a',ANCHOR,'-sr']).stdout
-        if getattr(self,'maintenance',None) and self.maintenance.get('server') and not all(x in actual for x in ('GUARD_DHCP_DISCOVER','GUARD_DHCP_RENEW','GUARD_DHCP_REPLY')):return False
+        if self.maintenance and self.maintenance.get('server') and not all(x in actual for x in ('GUARD_DHCP_DISCOVER','GUARD_DHCP_RENEW','GUARD_DHCP_REPLY')):return False
         if rules!=BLOCK and self.state.exists() and hashlib.sha256(actual.encode()).hexdigest()!=json.loads(self.state.read_text()).get('ruleHash'):return False
         if rules==BLOCK:return 'GUARD_BLOCK' in actual and 'GUARD_UID0_OUT' in actual and 'GUARD_TUN' not in actual
         return 'GUARD_BLOCK' in actual and 'GUARD_UID0_OUT' in actual and ('GUARD_TUN' in actual if rules else True)

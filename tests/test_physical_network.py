@@ -3,6 +3,7 @@ from unittest.mock import Mock,patch
 from guardlib import physical_network,NetworkNotReady,current_dhcp,BLOCK
 from resident import Resident
 from lifecycle import Cooldown
+from support import make_resident
 
 POLICY={'interface':'en0','server':'172.20.10.1','network':'172.20.10.0/28'}
 NWI='''Network information
@@ -30,7 +31,7 @@ class PhysicalNetworkTests(unittest.TestCase):
         for route,code in [(ROUTE,1),(ROUTE.replace('en0','utun1024'),0),(ROUTE.replace('172.20.10.1','192.168.0.1'),0),('',0)]:
             with self.subTest(route=route),patch('guardlib.current_dhcp',return_value=POLICY),patch('guardlib.cmd',side_effect=[Mock(stdout=NWI),Mock(stdout=route,returncode=code)]),self.assertRaises(NetworkNotReady):physical_network('en0')
     def resident(self):
-        g=Resident.__new__(Resident);g.state={'phase':'COOLDOWN'};g.m={'interface':'en0'};g.cooldown=Cooldown(90)
+        g=make_resident(self);g.state={'phase':'COOLDOWN'};g.m={'interface':'en0'};g.cooldown=Cooldown(90)
         g.gatecheck=Mock();g.emit=Mock();g.fw=Mock();g.fw.maintenance=POLICY;g.release_and_restore=Mock();g.verify_ordinary_connectivity=Mock();g.restoration_ready=Mock(return_value=True)
         return g
     def test_no_release_or_probe_before_network_ready_and_deadline_never_resets(self):

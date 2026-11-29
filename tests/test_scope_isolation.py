@@ -19,6 +19,7 @@ from protected_apps import (
     priority_rule_api,
     priority_rule_lines,
 )
+from support import make_resident
 
 M = {'frontIP': '1.1.1.1', 'frontPort': 443, 'interface': 'en0', 'tun': 'utun1024'}
 LAN = {'interface': 'en0', 'server': '192.168.0.1', 'network': '192.168.0.0/24'}
@@ -127,9 +128,8 @@ class ServiceDomainTests(unittest.TestCase):
     def test_app_route_check_covers_domain_connections_from_any_process(self):
         from guard_service import Guard
 
-        guard = Guard.__new__(Guard)
+        guard = make_resident(self)
         guard.m = {**self.manifest(['example.com']), 'expectedIP': '1.1.1.1'}
-        guard.health = None
         conns = [{'metadata': {'processPath': '/System/Library/Frameworks/WebKit.framework/XPCServices/N', 'host': 'auth.example.com'}, 'chains': ['DIRECT']}]
         rules = [{'type': t, 'payload': p, 'proxy': x} for t, p, x in priority_rule_api(guard.m)]
 
@@ -150,7 +150,7 @@ class ServiceDomainTests(unittest.TestCase):
             m = guard.m
             m['tun'] = 'utun9'
             with self.assertRaisesRegex(RuntimeError, 'N → auth.example.com（线路 DIRECT）'):
-                guard.check_structure()
+                Guard.check_structure(guard)
 
 
 

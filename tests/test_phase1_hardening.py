@@ -18,6 +18,7 @@ import leak_checks
 import recovery
 import resident
 import upgrade_resident
+from support import make_resident
 
 
 class Phase1HardeningTests(unittest.TestCase):
@@ -61,7 +62,7 @@ class Phase1HardeningTests(unittest.TestCase):
             self.assertTrue(log.exists())
 
     def test_fault_injection_disabled_by_default_in_production_resident(self):
-        r = object.__new__(resident.Resident)
+        r = make_resident(self)
         r.state = {'phase': 'GUARDED'}
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop('ROUTEGUARD_ENABLE_FAULT_INJECTION', None)

@@ -5,6 +5,7 @@ from guardlib import ProcessWatch,process_path
 from resident import Resident
 from health import Health,CheckFailure
 from protected_apps import regexes
+from support import make_resident
 
 class ProcessWatchTests(unittest.TestCase):
     def test_checks_kernel_path_every_time_without_full_rescan(self):
@@ -33,7 +34,7 @@ class ProcessWatchTests(unittest.TestCase):
 class StructureSnapshotTests(unittest.TestCase):
     def setUp(self):
         self.stack=ExitStack();self.addCleanup(self.stack.close)
-        g=self.g=Resident.__new__(Resident);g.m={'tun':'utun9','apps':[{'path':'/Applications/WeChat.app'}]};g.bundle={};g.state={}
+        g=self.g=make_resident(self);g.m={'tun':'utun9','apps':[{'path':'/Applications/WeChat.app'}]};g.bundle={};g.state={}
         g.health=Health();g.health.begin();g.fw=Mock();g.core=Mock();g.core.poll.return_value=None
         g.power_watch=Mock();g.baseline_unchanged=Mock();g.check_power_interlock=Mock();g.startup_browser_verified=True;g.last_network_check=100
         self.cfg={'tun':{'enable':True,'device':'utun9'},'mode':'rule','ipv6':False};self.rules=[]

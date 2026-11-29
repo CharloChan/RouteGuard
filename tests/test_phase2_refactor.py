@@ -20,6 +20,7 @@ import ipv4_gateway
 import network_watch
 import resident
 from health import CheckFailure, Health
+from support import make_resident
 
 
 class FakeTLSSocket:
@@ -220,7 +221,7 @@ class NetworkWatcherTests(unittest.TestCase):
 
 class ResidentPhase2Tests(unittest.TestCase):
     def _resident(self):
-        r = object.__new__(resident.Resident)
+        r = make_resident(self)
         r.m = {
             'interface': 'en0',
             'tun': 'utun4',

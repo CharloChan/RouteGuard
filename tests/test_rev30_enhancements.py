@@ -10,29 +10,29 @@ import redact
 from guard_service import Guard
 from health import Health
 from resident import Resident
+from support import make_resident
 
 
 class Generate204DiagnosticTests(unittest.TestCase):
     def test_204_diagnostic_runs_only_when_both_exit_probes_fail(self):
-        g = Guard.__new__(Guard)
-        g.m = {'gatewayPort': 50002}
-        g.gateway = Mock()
-        g.gateway.trace.snapshot.return_value = {'requests': [], 'active': 0, 'peakActive': 1, 'rejected': 0}
+        from guard_service import probe_exit
+        gateway = Mock()
+        gateway.trace.snapshot.return_value = {'requests': [], 'active': 0, 'peakActive': 1, 'rejected': 0}
 
         # Success path: probe_connectivity_204 is NEVER called
         ok_out = Mock(returncode=0, stdout='{"ip":"24.249.30.21"}\n__GUARD_METRICS__{}', stderr='')
-        with patch('guard_service.cmd', return_value=ok_out), patch.object(g, 'probe_connectivity_204') as mock_204:
-            res = g.probe()
+        with patch('guard_service.cmd', return_value=ok_out), patch('guard_service.probe_connectivity_204') as mock_204:
+            res = probe_exit(gateway, 50002, None)
         self.assertEqual(len(res), 2)
         mock_204.assert_not_called()
 
         # Both failed path: probe_connectivity_204 runs once and annotates samples
         fail_out = Mock(returncode=28, stdout='\n__GUARD_METRICS__{}', stderr='timed out')
-        with patch('guard_service.cmd', return_value=fail_out), patch.object(
-            g, 'probe_connectivity_204', return_value=True
+        with patch('guard_service.cmd', return_value=fail_out), patch(
+            'guard_service.probe_connectivity_204', return_value=True
         ) as mock_204:
-            res = g.probe()
-        mock_204.assert_called_once()
+            res = probe_exit(gateway, 50002, None)
+        mock_204.assert_called_once_with(50002, None)
         self.assertTrue(all(r.get('connectivity204') is True for r in res))
 
     def test_health_samples_distinguishes_blocked_detection_domain_from_dead_node(self):
@@ -87,7 +87,7 @@ class DiagnosticsRedactionTests(unittest.TestCase):
 
 class KeepAwakeToggleTests(unittest.TestCase):
     def test_keep_awake_spawns_caffeinate_only_while_guarded_and_releases_on_stop(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.state = {'phase': 'PAUSED'}
         r.keep_awake = False
         r._keep_awake_proc = None

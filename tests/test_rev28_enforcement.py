@@ -11,6 +11,7 @@ import protected_apps
 from guard_service import Guard
 from lifecycle import Cooldown
 from resident import Resident
+from support import make_resident
 
 
 class CompanionDaemonProtectionTests(unittest.TestCase):
@@ -121,7 +122,7 @@ class TtyResetTests(unittest.TestCase):
 
 class FaultTripEnforcementTests(unittest.TestCase):
     def _resident(self):
-        r = Resident.__new__(Resident)
+        r = make_resident(self)
         r.m = {'interface': 'en0', 'apps': [{'path': '/Applications/ChatGPT.app', 'executable': '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT'}]}
         r.state = {'phase': 'GUARDED', 'strictLaunchGateAvailable': True}
         r.fw = Mock()
