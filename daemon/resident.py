@@ -70,7 +70,7 @@ from network_watch import CoreProcessWatcher, NetworkWatcher
 from redact import redact_data
 from self_profile import SelfProfile
 
-BACKEND_REVISION = 48
+BACKEND_REVISION = 49
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 1.5
 STATUS_CACHE_INTERVAL = 1.0
@@ -514,6 +514,8 @@ class Resident(Guard):
         }
 
     def observed_leaks(self):
+        if self.state['leaks'].get('reverified'):
+            self.emit('LEAK_PROBE_REVERIFIED', error=self.state['leaks']['reverified'])
         self.health.leaks(self.state['leaks'])
 
     def gatecheck(self, blocked, proof=True):

@@ -4,7 +4,7 @@
 
 <p align="center"><img src="docs/images/main.png" width="420" alt="线路保护主界面：保护中，固定双跳链路与出口 IP"></p>
 
-面向 macOS + Clash Verge / Mihomo（TUN 模式）的**固定双跳链路与防泄漏常驻保护系统（修订 48）**。
+面向 macOS + Clash Verge / Mihomo（TUN 模式）的**固定双跳链路与防泄漏常驻保护系统（修订 49）**。
 支持自由选择受保护的签名桌面应用（`.app`）与独立原生命令行工具（如 `claude`、`codex` 等，最多 16 项），采用 **UID 物理锁 + 完整保留原 Clash 订阅分流** 架构：普通用户进程内核级禁直出公网（区域网路照常可用），UU远程 / 国内直连 / 自定义分流组 100% 遵循原 Clash 规则；受保护目标（含其服务域名）强制锁定固定双跳（TCP / 固定端口 Hysteria2 → 落地）、独立 IPv4 DoH、官方 Santa 执行拦截、原生 IOKit 休眠唤醒守护、`kqueue` 主核心监控及独立无头 Chrome 自检。
 
 ## 使用前须知

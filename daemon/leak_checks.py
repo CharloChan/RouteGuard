@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 from guardlib import cmd, physical_dns_servers
+from health import describe
 
 
 def _dns_probe_targets(interface):
@@ -48,7 +49,10 @@ def _udp53_single(interface, server):
 def dns_probe(interface, targets=None):
     """Send direct UDP/53 queries bound to the physical interface across local + global resolvers."""
     servers = list(targets) if targets is not None else _dns_probe_targets(interface)
-    return any(_udp53_single(interface, srv) for srv in servers)
+    # In parallel: under PF every query waits out its full timeout, so one at a time would
+    # spend most of the probe's time budget on DNS alone.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(servers)) as pool:
+        return any(list(pool.map(lambda srv: _udp53_single(interface, srv), servers)))
 
 
 def policy_snapshot(home, domain='com.google.Chrome'):
@@ -150,7 +154,7 @@ def dns_one(srv):
   return len(r)>=12 and r[:2]==q[:2]
  except OSError:return False
 def dns_udp():
- return any(dns_one(srv) for srv in dns_targets)
+ with concurrent.futures.ThreadPoolExecutor(max_workers=len(dns_targets)) as pool:return any(list(pool.map(dns_one,dns_targets)))
 def v6():
  try:
   with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as s:
@@ -166,28 +170,48 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
 """
 
 
+class ProbeIncomplete(RuntimeError):
+    """The uid-dropped probe exited without reporting results: not a leak, not a pass."""
+
+
+def _uid_probe(m, dns_targets):
+    proc = subprocess.run(
+        ['/usr/bin/python3', '-I', '-c', _UID_PROBE_SCRIPT, m['interface'], json.dumps(dns_targets)],
+        capture_output=True,
+        text=True,
+        timeout=6,
+        cwd='/tmp',
+        user=int(m['uid']),
+        group=int(m['gid']),
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ProbeIncomplete('uid-dropped leak probe failed: ' + (proc.stderr or proc.stdout)[-200:])
+    return json.loads(proc.stdout)
+
+
 def probes(m):
     """Verify non-root user processes cannot egress directly over the physical interface."""
     dns_targets = _dns_probe_targets(m['interface'])
+    reverified = None
     if os.geteuid() == 0 and m.get('uid') and m.get('gid') is not None:
-        proc = subprocess.run(
-            ['/usr/bin/python3', '-I', '-c', _UID_PROBE_SCRIPT, m['interface'], json.dumps(dns_targets)],
-            capture_output=True,
-            text=True,
-            timeout=6,
-            cwd='/tmp',
-            user=int(m['uid']),
-            group=int(m['gid']),
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            raise RuntimeError('uid-dropped leak probe failed: ' + (proc.stderr or proc.stdout)[-200:])
-        values = json.loads(proc.stdout)
+        # Same rule as the exit and browser checks: a run that only did not finish is no evidence
+        # of a leak and is run once more; any direct path that answers fails at once.
+        for attempt in (1, 2):
+            try:
+                values = _uid_probe(m, dns_targets)
+                break
+            except (subprocess.TimeoutExpired, ProbeIncomplete) as error:
+                reason = describe(error)
+                if attempt == 2:
+                    raise RuntimeError(f'直连探针未完成：{reason}（已复核一次）') from error
+                reverified = reason
     else:
         values = _run_probes_local(m['interface'], dns_targets=dns_targets)
 
     uid_label = m.get('uid', os.geteuid())
     return {
+        'reverified': reverified,
         'checkedAt': time.time(),
         'physicalTCPBlocked': not values[0],
         'physicalDNSBlocked': not values[1],

@@ -1,15 +1,20 @@
-"""A slow tool is looked at again before it trips protection, a failed DNS lookup
+"""A slow tool is looked at again before it trips protection, a direct-egress probe that only
+did not finish is run once more, a failed DNS lookup
 follows the exit probe rule instead of tripping on its own,
 and a fault records only the check that failed this time, in one readable line."""
+import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from health import CheckFailure, Health, describe
 from launch_gate import FILEINFO_BATCH, LaunchGate
+import leak_checks
 import test_probing
+from support import make_resident
 
 
 class DescribeTests(unittest.TestCase):
@@ -165,6 +170,79 @@ class DNSFollowsExitRuleTests(unittest.TestCase):
                 patch('resident.transition'), patch('resident.fence_rules'), self.assertRaises(StopIteration):
             r._recheck_hold()
         self.assertEqual([c[0] for c in order.mock_calls], ['close', 'probe'])
+
+
+LEAK_M = {'interface': 'en0', 'uid': 502, 'gid': 20}
+ALL_BLOCKED = json.dumps([False, False, False, False, False])
+
+
+def probe_run(stdout, returncode=0):
+    return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr='')
+
+
+def probe_timeout():
+    return subprocess.TimeoutExpired(['/usr/bin/python3', '-I', '-c', '...'], 6)
+
+
+class LeakProbeRerunTests(unittest.TestCase):
+    def run_probes(self, *outcomes):
+        run = Mock(side_effect=list(outcomes))
+        with patch('leak_checks._dns_probe_targets', return_value=['1.1.1.1']), \
+             patch('leak_checks.os.geteuid', return_value=0), \
+             patch('leak_checks.subprocess.run', run):
+            return leak_checks.probes(LEAK_M), run
+
+    def test_timeout_then_clean_run_passes_and_is_recorded(self):
+        result, run = self.run_probes(probe_timeout(), probe_run(ALL_BLOCKED))
+        self.assertTrue(result['ok'])
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(result['reverified'], 'python3 在 6 秒内没有完成')
+
+    def test_exit_without_results_then_clean_run_passes(self):
+        result, _ = self.run_probes(probe_run('', returncode=1), probe_run(ALL_BLOCKED))
+        self.assertTrue(result['ok'])
+        self.assertIn('uid-dropped leak probe failed', result['reverified'])
+
+    def test_two_unfinished_runs_fail(self):
+        for outcomes in ((probe_timeout(), probe_timeout()), (probe_timeout(), probe_run('', returncode=1))):
+            with self.assertRaisesRegex(RuntimeError, '已复核一次'):
+                self.run_probes(*outcomes)
+
+    def test_a_direct_path_that_answers_fails_without_rerun(self):
+        result, run = self.run_probes(probe_run(json.dumps([False, True, False, False, False])))
+        self.assertFalse(result['ok'])
+        self.assertFalse(result['physicalDNSBlocked'])
+        self.assertEqual(run.call_count, 1)
+
+    def test_clean_first_run_is_not_marked_reverified(self):
+        result, _ = self.run_probes(probe_run(ALL_BLOCKED))
+        self.assertIsNone(result['reverified'])
+
+    def test_rerun_is_reported_as_an_event(self):
+        r = make_resident(self)
+        r.emit = Mock()
+        r.state['leaks'] = {'reverified': 'python3 在 6 秒内没有完成'}
+        r.observed_leaks()
+        r.emit.assert_called_once_with('LEAK_PROBE_REVERIFIED', error='python3 在 6 秒内没有完成')
+
+
+class ParallelDNSProbeTests(unittest.TestCase):
+    def test_dns_targets_wait_out_their_timeouts_together(self):
+        def silent(interface, server):
+            time.sleep(0.3)
+            return False
+        with patch('leak_checks._udp53_single', side_effect=silent):
+            started = time.monotonic()
+            self.assertFalse(leak_checks.dns_probe('en0', ['192.168.0.1', '192.168.31.1', '1.1.1.1']))
+        self.assertLess(time.monotonic() - started, 0.6)
+
+    def test_any_answering_target_is_a_leak(self):
+        with patch('leak_checks._udp53_single', side_effect=lambda i, s: s == '1.1.1.1'):
+            self.assertTrue(leak_checks.dns_probe('en0', ['192.168.0.1', '1.1.1.1']))
+
+    def test_uid_script_probes_dns_targets_in_parallel(self):
+        compile(leak_checks._UID_PROBE_SCRIPT, '<uid-probe>', 'exec')
+        self.assertIn('pool.map(dns_one,dns_targets)', leak_checks._UID_PROBE_SCRIPT)
 
 
 if __name__ == '__main__':
