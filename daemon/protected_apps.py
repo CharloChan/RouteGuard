@@ -285,12 +285,19 @@ def _companion_match_prefix(resolved: Path, data_root: Path) -> str:
         rel_parts = resolved.relative_to(data_root).parts
     except ValueError:
         rel_parts = ()
-    # Generalize versioned subdirectories inside the target's own data root (e.g. Claude/claude-code/2.1.334/.../claude.app/).
+    # Generalize versioned or atomic-swap slot subdirectories inside the target's own data root
+    # (e.g. Claude/claude-code/2.1.334/.../claude.app/ or Claude/claude-code-fixed/a/claude.app/).
     for idx in range(1, max(1, len(rel_parts) - 1)):
         parent_seg = rel_parts[idx - 1]
         if parent_seg.endswith('.framework') or parent_seg.endswith('.app'):
             break
         if _SEMVER_DIR_RE.fullmatch(rel_parts[idx]):
+            return str(data_root.joinpath(*rel_parts[:idx])) + '/'
+        if (
+            idx + 1 < len(rel_parts)
+            and rel_parts[idx + 1].endswith('.app')
+            and re.fullmatch(r'[a-zA-Z0-9]{1,2}|current|active|latest', rel_parts[idx])
+        ):
             return str(data_root.joinpath(*rel_parts[:idx])) + '/'
     if '.app/Contents/' in res_str:
         return res_str.split('.app/Contents/', 1)[0] + '.app/Contents/'
@@ -300,6 +307,7 @@ def _companion_match_prefix(resolved: Path, data_root: Path) -> str:
 _COMPANION_SKIP_DIRS = frozenset(
     {
         '.git',
+        'aside',
         'logs',
         'log',
         'cache',
@@ -1034,27 +1042,38 @@ def _append_companion_inventory(item_info, m, result, seen):
         seen.add(resolved)
         c_team = comp['teamID']
         c_ident = comp['identifier']
-        if c_team and c_ident:
-            cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
-            result.append(
-                {
-                    'path': str(resolved),
-                    'signingID': c_team + ':' + c_ident,
-                    'sha256': sha256_file(resolved),
-                    # For generic runtime names (e.g. a private vendor-signed `node`), lock strictly
-                    # by exact BINARY SHA-256 rather than a broad TeamID:node SIGNINGID rule.
-                    'scopedSigningID': resolved.name.lower() not in FORBIDDEN_CLI_NAMES,
-                }
-            )
-        else:
-            result.append(
-                {
-                    'path': str(resolved),
-                    'signingID': '',
-                    'sha256': sha256_file(resolved),
-                    'scopedSigningID': False,
-                }
-            )
+        try:
+            if c_team and c_ident:
+                cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
+                sha = sha256_file(resolved)
+                result.append(
+                    {
+                        'path': str(resolved),
+                        'signingID': c_team + ':' + c_ident,
+                        'sha256': sha,
+                        # For generic runtime names (e.g. a private vendor-signed `node`), lock strictly
+                        # by exact BINARY SHA-256 rather than a broad TeamID:node SIGNINGID rule.
+                        'scopedSigningID': resolved.name.lower() not in FORBIDDEN_CLI_NAMES,
+                        'companion': True,
+                    }
+                )
+            else:
+                sha = sha256_file(resolved)
+                result.append(
+                    {
+                        'path': str(resolved),
+                        'signingID': '',
+                        'sha256': sha,
+                        'scopedSigningID': False,
+                        'companion': True,
+                    }
+                )
+        except (FileNotFoundError, RuntimeError):
+            # Mutable app data roots can atomically swap/delete transient staging copies mid-walk.
+            # If the file still exists, codesign failed on a real binary and must still raise.
+            if not resolved.exists():
+                continue
+            raise
 
 
 def inventory(m=None):
@@ -1062,8 +1081,10 @@ def inventory(m=None):
     apps = m['apps'] if 'apps' in m else [inspect_app('/Applications/Google Chrome.app', m)]
     result = []
     seen = set()
+    inspected = []
     for saved in apps:
         item_info = inspect_app(saved['path'], m)
+        inspected.append(item_info)
         if item_info.get('kind') == 'cli':
             # For signed CLIs with a TeamID, allow version-folder minor upgrades only if explicitly re-prepared;
             # while armed, executable path + TeamID + bundleID must remain consistent.
@@ -1082,7 +1103,6 @@ def inventory(m=None):
                         'scopedSigningID': has_team,
                     }
                 )
-            _append_companion_inventory(item_info, m, result, seen)
             continue
 
         if any(item_info[k] != saved.get(k) for k in ('bundleID', 'teamID', 'executable')):
@@ -1137,5 +1157,8 @@ def inventory(m=None):
                 )
         if not any(x['path'] == item_info['executable'] for x in result):
             raise RuntimeError('找不到应用主程序')
+    # Collect companion daemons only after every primary target executable has been recorded so
+    # an earlier app's data-root scan can never shadow a later primary CLI executable.
+    for item_info in inspected:
         _append_companion_inventory(item_info, m, result, seen)
     return sorted(result, key=lambda x: x['path'])

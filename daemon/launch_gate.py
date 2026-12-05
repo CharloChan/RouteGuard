@@ -10,7 +10,7 @@ TEAM='ZMCG7MLDV9'
 
 def key(rule):return (rule['rule_type'],rule['identifier'])
 
-from protected_apps import inventory, inventory_stat_signature, sha256_file
+from protected_apps import inventory, inventory_stat_signature, matches, sha256_file
 
 FULL_INVENTORY_INTERVAL = 600.0
 # Periodic full santactl fileinfo re-verification while locked (stat changes trigger immediate re-check).
@@ -240,6 +240,31 @@ class LaunchGate:
             except subprocess.TimeoutExpired:out=self.cli('fileinfo','--json','--key','Rule',*batch)
             values+=json.loads(out)
         return values
+    def _safe_companion_rotation(self,old,current):
+        """Accept background runtime rotation of signed companion binaries only when:
+        - every primary app/CLI executable is strictly unchanged,
+        - every added or removed companion carries a scoped SIGNINGID already enforced in Santa's owned rules, and
+        - every new/changed companion path is already covered by active Clash routing prefixes.
+        """
+        old_primary=[x for x in old if not x.get('companion')]
+        cur_primary=[x for x in current if not x.get('companion')]
+        if old_primary!=cur_primary:return False
+        def _sig(item):return (item['path'],item.get('sha256'),item.get('signingID'),bool(item.get('scopedSigningID')))
+        old_map={_sig(x):x for x in old if x.get('companion')}
+        cur_map={_sig(x):x for x in current if x.get('companion')}
+        if set(old_map)==set(cur_map):return True
+        owned_signing_ids={r['identifier'] for r in self.owned() if r.get('rule_type')=='SIGNINGID'}
+        for key_removed in set(old_map)-set(cur_map):
+            item=old_map[key_removed]
+            if not item.get('scopedSigningID') or item.get('signingID') not in owned_signing_ids:
+                return False
+        for key_added in set(cur_map)-set(old_map):
+            item=cur_map[key_added]
+            if not item.get('scopedSigningID') or item.get('signingID') not in owned_signing_ids:
+                return False
+            if not matches(item['path'],self.m):
+                return False
+        return True
     def unchanged(self,force=False):
         old=json.loads(self.catalog.read_text())
         now=time.monotonic()
@@ -247,6 +272,10 @@ class LaunchGate:
             current_stat=inventory_stat_signature(self.m,old)
             if current_stat is not None and current_stat==self._inventory_stat:
                 return
-        if inventory(self.m)!=old:raise RuntimeError('Application updated; pause and prepare the inspected binaries again')
-        self._inventory_stat=inventory_stat_signature(self.m,old)
+        current=inventory(self.m)
+        if current!=old:
+            if not self._safe_companion_rotation(old,current):
+                raise RuntimeError('Application updated; pause and prepare the inspected binaries again')
+            atomic(self.catalog,current)
+        self._inventory_stat=inventory_stat_signature(self.m,current)
         self._last_full_inventory=now

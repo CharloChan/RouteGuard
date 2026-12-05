@@ -168,7 +168,7 @@ def write_backend_payload_archive(dist: Path, archive_path: Path) -> Path:
 
 def read_app_version() -> str:
     plist = plistlib.loads((APP_DIR / 'Info.plist').read_bytes())
-    return str(plist.get('CFBundleShortVersionString') or '1.0.0')
+    return str(plist.get('CFBundleShortVersionString') or '1.0.1')
 
 
 # A self-signed code signing certificate with this name, created once in the login keychain,

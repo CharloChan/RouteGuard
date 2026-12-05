@@ -564,6 +564,138 @@ class DescendantKillAndCompanionPrefixTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '签名校验失败'):
                     protected_apps.inspect_app(str(t3_bundle), m)
 
+    def test_companion_discovery_skips_aside_staging_and_generalizes_atomic_swap_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            data_root = home / 'Library/Application Support/Claude'
+            active_bin = data_root / 'claude-code-fixed/a/claude.app/Contents/MacOS/claude'
+            aside_bin = data_root / 'claude-code-fixed/a/aside/claude.app/Contents/MacOS/claude'
+            for path in (active_bin, aside_bin):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 32)
+                path.chmod(0o755)
+
+            with patch('protected_apps._is_macho_executable', return_value=True), patch(
+                'protected_apps._cached_codesign_identity', return_value=('Q6L2SF6YDW', 'com.anthropic.claude-code')
+            ):
+                bins, prefs = protected_apps._discover_companion_binaries(
+                    'Claude', 'com.anthropic.claudefordesktop', 'Q6L2SF6YDW', '/Applications/Claude.app/Contents/MacOS/Claude', home
+                )
+
+            self.assertEqual([b['path'] for b in bins], [active_bin])
+            self.assertEqual(prefs, [str(data_root / 'claude-code-fixed') + '/'])
+            # Generalized prefix covers atomic flip from slot `a` to slot `b`
+            slot_b = str(data_root / 'claude-code-fixed/b/claude.app/Contents/MacOS/claude')
+            manifest = {'apps': [{'kind': 'app', 'path': '/Applications/Claude.app', 'extraPrefixes': prefs}]}
+            self.assertTrue(protected_apps.matches(slot_b, manifest))
+
+    def test_append_companion_inventory_skips_vanished_staging_but_raises_on_real_codesign_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            vanishing = home / 'Library/Application Support/Claude/claude-code/2.1.335/claude.app/Contents/MacOS/claude'
+            tampered = home / 'Library/Application Support/Claude/claude-code/2.1.336/claude.app/Contents/MacOS/claude'
+            for path in (vanishing, tampered):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 32)
+                path.chmod(0o755)
+
+            app_info = {
+                'name': 'Claude',
+                'bundleID': 'com.anthropic.claudefordesktop',
+                'teamID': 'Q6L2SF6YDW',
+                'executable': '/Applications/Claude.app/Contents/MacOS/Claude',
+                'path': '/Applications/Claude.app',
+                'kind': 'app',
+            }
+
+            # 1. File vanishes right before codesign completes -> skipped cleanly
+            def vanish_mid_verify(args, **kwargs):
+                target = Path(args[-1])
+                if target == vanishing:
+                    target.unlink(missing_ok=True)
+                    raise RuntimeError('codesign failed: No such file or directory')
+                return Mock(stdout='', stderr='', returncode=0)
+
+            out = []
+            with patch('protected_apps._is_macho_executable', return_value=True), patch(
+                'protected_apps._cached_codesign_identity', return_value=('Q6L2SF6YDW', 'com.anthropic.claude-code')
+            ), patch('protected_apps.cmd', side_effect=vanish_mid_verify):
+                protected_apps._append_companion_inventory(app_info, {'home': str(home)}, out, set())
+            self.assertEqual([x['path'] for x in out], [str(tampered)])
+            self.assertTrue(out[0]['companion'])
+            self.assertTrue(out[0]['scopedSigningID'])
+
+            # 2. Existing tampered binary fails codesign -> MUST still raise
+            def real_codesign_error(args, **kwargs):
+                raise RuntimeError('codesign failed: invalid signature')
+
+            with patch('protected_apps._is_macho_executable', return_value=True), patch(
+                'protected_apps._cached_codesign_identity', return_value=('Q6L2SF6YDW', 'com.anthropic.claude-code')
+            ), patch('protected_apps.cmd', side_effect=real_codesign_error):
+                with self.assertRaisesRegex(RuntimeError, 'invalid signature'):
+                    protected_apps._append_companion_inventory(app_info, {'home': str(home)}, [], set())
+
+    def test_inventory_keeps_primary_cli_non_companion_regardless_of_app_order(self):
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            app_bundle = home / 'Applications/Claude.app'
+            app_exec = app_bundle / 'Contents/MacOS/Claude'
+            app_exec.parent.mkdir(parents=True)
+            (app_bundle / 'Contents/Info.plist').write_bytes(
+                plistlib.dumps({'CFBundleIdentifier': 'com.anthropic.claudefordesktop', 'CFBundleExecutable': 'Claude'})
+            )
+            app_exec.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x01' * 32)
+            app_exec.chmod(0o755)
+
+            cli_dir = home / '.local/share/claude/versions'
+            cli_dir.mkdir(parents=True)
+            cli_current = cli_dir / '2.1.332'
+            cli_old = cli_dir / '2.1.331'
+            cli_current.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x02' * 32)
+            cli_old.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x03' * 32)
+            cli_current.chmod(0o755)
+            cli_old.chmod(0o755)
+
+            app_saved = {
+                'kind': 'app',
+                'name': 'Claude',
+                'path': str(app_bundle),
+                'bundleID': 'com.anthropic.claudefordesktop',
+                'teamID': 'Q6L2SF6YDW',
+                'executable': str(app_exec),
+            }
+            cli_saved = {
+                'kind': 'cli',
+                'name': 'claude',
+                'path': str(home / '.local/bin/claude'),
+                'bundleID': 'com.anthropic.claude-code',
+                'teamID': 'Q6L2SF6YDW',
+                'executable': str(cli_current),
+            }
+            manifest = {'home': str(home), 'apps': [app_saved, cli_saved]}
+
+            def fake_inspect(path, m):
+                return app_saved if path == str(app_bundle) else cli_saved
+
+            def fake_cmd(args, **kwargs):
+                if args[:3] == ['/usr/bin/codesign', '-dv', '--verbose=4']:
+                    return Mock(stderr='TeamIdentifier=Q6L2SF6YDW\nIdentifier=com.anthropic.claudefordesktop\n', stdout='', returncode=0)
+                return Mock(stderr='', stdout='', returncode=0)
+
+            with patch('protected_apps.inspect_app', side_effect=fake_inspect), patch(
+                'protected_apps._is_macho_executable', return_value=True
+            ), patch(
+                'protected_apps._cached_codesign_identity', return_value=('Q6L2SF6YDW', 'com.anthropic.claude-code')
+            ), patch('protected_apps.cmd', side_effect=fake_cmd):
+                items = {x['path']: x for x in protected_apps.inventory(manifest)}
+
+            # Primary CLI executable must NOT be downgraded to companion even when Claude.app comes first.
+            self.assertFalse(items[str(app_exec)].get('companion', False))
+            self.assertFalse(items[str(cli_current)].get('companion', False))
+            self.assertTrue(items[str(cli_old)].get('companion', False))
+
 
 if __name__ == '__main__':
     unittest.main()

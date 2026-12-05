@@ -318,5 +318,98 @@ class ParallelDNSProbeTests(unittest.TestCase):
         self.assertIn('pool.map(dns_one,dns_targets)', leak_checks._UID_PROBE_SCRIPT)
 
 
+class CompanionRotationTests(unittest.TestCase):
+    def _setup_gate(self, tmp_dir):
+        root = Path(tmp_dir).resolve()
+        app_exec = root / 'Applications/Claude.app/Contents/MacOS/Claude'
+        app_exec.parent.mkdir(parents=True)
+        app_exec.write_bytes(b'primary-claude')
+
+        comp_prefix = str(root / 'Library/Application Support/Claude/claude-code') + '/'
+        old_comp = root / 'Library/Application Support/Claude/claude-code/2.1.334/claude.app/Contents/MacOS/claude'
+        new_comp = root / 'Library/Application Support/Claude/claude-code/2.1.335/claude.app/Contents/MacOS/claude'
+        old_comp.parent.mkdir(parents=True)
+        old_comp.write_bytes(b'comp-2.1.334')
+        new_comp.parent.mkdir(parents=True)
+        new_comp.write_bytes(b'comp-2.1.335')
+
+        manifest = {
+            'apps': [
+                {
+                    'kind': 'app',
+                    'name': 'Claude',
+                    'path': str(root / 'Applications/Claude.app'),
+                    'executable': str(app_exec),
+                    'extraPrefixes': [comp_prefix],
+                }
+            ]
+        }
+        primary = {
+            'path': str(app_exec),
+            'signingID': 'Q6L2SF6YDW:com.anthropic.claudefordesktop',
+            'sha256': 'a' * 64,
+            'scopedSigningID': True,
+        }
+        comp_old_item = {
+            'path': str(old_comp),
+            'signingID': 'Q6L2SF6YDW:com.anthropic.claude-code',
+            'sha256': 'b' * 64,
+            'scopedSigningID': True,
+            'companion': True,
+        }
+        comp_new_item = {
+            'path': str(new_comp),
+            'signingID': 'Q6L2SF6YDW:com.anthropic.claude-code',
+            'sha256': 'c' * 64,
+            'scopedSigningID': True,
+            'companion': True,
+        }
+        gate = LaunchGate(manifest)
+        gate.catalog = root / 'protected-executables.json'
+        gate.journal = root / 'owned-santa-rules.json'
+        gate.catalog.write_text(json.dumps([primary, comp_old_item]))
+        gate.journal.write_text(json.dumps([
+            {'rule_type': 'BINARY', 'identifier': '0' * 64, 'policy': 'SILENT_BLOCKLIST'},
+            {'rule_type': 'SIGNINGID', 'identifier': 'Q6L2SF6YDW:com.anthropic.claudefordesktop', 'policy': 'SILENT_BLOCKLIST'},
+            {'rule_type': 'SIGNINGID', 'identifier': 'Q6L2SF6YDW:com.anthropic.claude-code', 'policy': 'SILENT_BLOCKLIST'},
+        ]))
+        return root, gate, primary, comp_old_item, comp_new_item
+
+    def test_safe_signed_companion_rotation_updates_catalog_without_tripping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, gate, primary, _, comp_new = self._setup_gate(tmp)
+            rotated = [primary, comp_new]
+            with patch('launch_gate.inventory', return_value=rotated):
+                gate.unchanged(force=True)
+            self.assertEqual(json.loads(gate.catalog.read_text()), rotated)
+            self.assertIsNotNone(gate._inventory_stat)
+
+    def test_unsafe_companion_and_primary_changes_still_trip_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, gate, primary, comp_old, comp_new = self._setup_gate(tmp)
+            original_catalog = json.loads(gate.catalog.read_text())
+
+            cases = [
+                ('primary hash changed', [{**primary, 'sha256': 'f' * 64}, comp_old]),
+                ('companion scopedSigningID False (hash-only private runtime)', [primary, {**comp_new, 'scopedSigningID': False}]),
+                ('companion has new unknown signingID', [primary, {**comp_new, 'signingID': 'Q6L2SF6YDW:com.anthropic.new-helper'}]),
+                ('companion outside active Clash extraPrefixes', [primary, {**comp_new, 'path': str(root / 'Other/claude')}]),
+            ]
+            for label, mutated in cases:
+                with self.subTest(label=label):
+                    gate.catalog.write_text(json.dumps(original_catalog))
+                    with patch('launch_gate.inventory', return_value=mutated):
+                        with self.assertRaisesRegex(RuntimeError, 'Application updated'):
+                            gate.unchanged(force=True)
+                    self.assertEqual(json.loads(gate.catalog.read_text()), original_catalog)
+
+            # Removing a hash-only companion (scopedSigningID=False) must also still trip
+            hash_only_old = {**comp_old, 'scopedSigningID': False}
+            gate.catalog.write_text(json.dumps([primary, hash_only_old]))
+            with patch('launch_gate.inventory', return_value=[primary, comp_new]):
+                with self.assertRaisesRegex(RuntimeError, 'Application updated'):
+                    gate.unchanged(force=True)
+
+
 if __name__ == '__main__':
     unittest.main()
