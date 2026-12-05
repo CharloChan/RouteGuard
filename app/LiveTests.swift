@@ -14,7 +14,14 @@ actor TestSender {
 @main struct DailyFlowTests {
     @MainActor static func main() async throws {
         var assertions = 0
-        func check(_ condition: Bool, _ name: String) { precondition(condition, name); assertions += 1 }
+        func check(_ condition: Bool, _ name: String) {
+            if !condition {
+                fputs("ASSERTION FAILED: \(name)\n", stderr)
+                fflush(stderr)
+                exit(1)
+            }
+            assertions += 1
+        }
         func settled(_ store: LiveStore) async throws {
             for _ in 0..<200 { if !store.busy { return }; try await Task.sleep(nanoseconds: 10_000_000) }
             fatalError("operation did not settle")
@@ -173,18 +180,30 @@ actor TestSender {
         check(kaBox.actions == ["set-keep-awake"] && kaStore.snapshot?.keepAwake == true, "setKeepAwake dispatches IPC and updates snapshot")
 
         // Idle input filter: synthetic events are only constructed, never posted.
-        func mouse(_ type: CGEventType, dx: Int64, dy: Int64) -> CGEvent {
-            let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .left)!
-            e.setIntegerValueField(.mouseEventDeltaX, value: dx); e.setIntegerValueField(.mouseEventDeltaY, value: dy); return e
+        // Headless macOS CI runners without WindowServer return nil from CGEvent constructors; skip cleanly there.
+        let eventSource = CGEventSource(stateID: .privateState)
+        func mouse(_ type: CGEventType, dx: Int64, dy: Int64) -> CGEvent? {
+            guard let e = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: .zero, mouseButton: .left) else {
+                return nil
+            }
+            e.setIntegerValueField(.mouseEventDeltaX, value: dx)
+            e.setIntegerValueField(.mouseEventDeltaY, value: dy)
+            return e
         }
-        check(!InputActivityMonitor.isRealInput(type: .mouseMoved, event: mouse(.mouseMoved, dx: 0, dy: 0)), "zero-delta keep-alive move is not input")
-        check(InputActivityMonitor.isRealInput(type: .mouseMoved, event: mouse(.mouseMoved, dx: 3, dy: 0)), "real pointer movement is input")
-        check(InputActivityMonitor.isRealInput(type: .leftMouseDown, event: mouse(.leftMouseDown, dx: 0, dy: 0)), "click is input")
-        let key = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
-        check(InputActivityMonitor.isRealInput(type: .keyDown, event: key), "key press is input")
-        let still = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 0, wheel2: 0, wheel3: 0)!
-        check(!InputActivityMonitor.isRealInput(type: .scrollWheel, event: still), "empty scroll is not input")
-        check(!InputActivityMonitor.isRealInput(type: .null, event: key), "null events are not input")
+        if let zeroMove = mouse(.mouseMoved, dx: 0, dy: 0),
+           let realMove = mouse(.mouseMoved, dx: 3, dy: 0),
+           let click = mouse(.leftMouseDown, dx: 0, dy: 0),
+           let key = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+           let still = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 1, wheel1: 0, wheel2: 0, wheel3: 0) {
+            check(!InputActivityMonitor.isRealInput(type: .mouseMoved, event: zeroMove), "zero-delta keep-alive move is not input")
+            check(InputActivityMonitor.isRealInput(type: .mouseMoved, event: realMove), "real pointer movement is input")
+            check(InputActivityMonitor.isRealInput(type: .leftMouseDown, event: click), "click is input")
+            check(InputActivityMonitor.isRealInput(type: .keyDown, event: key), "key press is input")
+            check(!InputActivityMonitor.isRealInput(type: .scrollWheel, event: still), "empty scroll is not input")
+            check(!InputActivityMonitor.isRealInput(type: .null, event: key), "null events are not input")
+        } else {
+            print("Note: skipping synthetic CGEvent checks (headless runner without WindowServer)")
+        }
         // Hop countries come only from real IPs: no address or no entry means unknown, never a guessed default.
         check(GuardGeoEngine.host(of: "203.0.113.9:37001") == "203.0.113.9", "endpoint port stripped")
         check(GuardGeoEngine.host(of: "203.0.113.9") == "203.0.113.9", "bare address kept")

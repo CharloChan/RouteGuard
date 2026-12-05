@@ -373,7 +373,7 @@ def run_swift_tests():
         test_bin = tmp_path / 'LiveTests'
         subprocess.run(
             [
-                'swiftc', '-O', '-target', APPLE_SILICON_TARGET, '-parse-as-library', *cache_flags,
+                'swiftc', '-target', APPLE_SILICON_TARGET, '-parse-as-library', *cache_flags,
                 str(APP_DIR / 'LiveGuard.swift'),
                 str(APP_DIR / 'GuardDesignSystem.swift'),
                 str(APP_DIR / 'OnboardingViews.swift'),

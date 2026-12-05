@@ -300,11 +300,12 @@ struct UnifiedGuardView: View {
             // Changing the theme sends one band of light across the window.
             if motion {
                 GeometryReader { geo in
+                    let sweepWidth = geo.size.width
                     LinearGradient(colors: [.clear, .white.opacity(0.16), .clear], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: geo.size.width * 0.45)
+                        .frame(width: sweepWidth * 0.45)
                         .rotationEffect(.degrees(12))
                         .keyframeAnimator(initialValue: -1.0, trigger: themeID) { content, x in
-                            content.offset(x: geo.size.width * x).opacity(abs(x) < 1 ? 1 : 0)
+                            content.offset(x: sweepWidth * x).opacity(abs(x) < 1 ? 1 : 0)
                         } keyframes: { _ in
                             KeyframeTrack {
                                 LinearKeyframe(-0.6, duration: 0.01)
