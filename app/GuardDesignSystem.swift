@@ -5745,11 +5745,24 @@ struct TelemetryMatrixGrid: View {
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
     @GuardViewState private var hoveredID: String? = nil
+    @GuardViewState private var gridHovered = false
+    @GuardViewState private var hoverGen = 0
     @GuardViewState private var appeared = false
 
     private var hoveredCell: TelemetryMatrixCell? {
         guard let hoveredID else { return nil }
         return cells.first { $0.id == hoveredID }
+    }
+
+    private func scheduleClearHover() {
+        hoverGen += 1
+        let token = hoverGen
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            if hoverGen == token && !gridHovered {
+                hoveredID = nil
+            }
+        }
     }
 
     private func cellsInGroup(_ g: Int) -> [TelemetryMatrixCell] {
@@ -5793,17 +5806,19 @@ struct TelemetryMatrixGrid: View {
                 .animation(motion ? GuardTokens.snappy.delay(Double(completionRank) * 0.035) : nil, value: cell.passed)
                 .animation(motion ? GuardTokens.snappy.delay(Double(completionRank) * 0.035) : nil, value: cell.checkedAt)
                 .animation(motion ? GuardTokens.snappy.delay(Double(globalIdx) * 0.012) : nil, value: appeared)
-                .padding(.vertical, 2)
+                .padding(.horizontal, 2.25)
+                .padding(.vertical, 3.5)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(cell.groupTitle) \(cell.label)：\(cell.passed == true ? "通过" : (cell.passed == false ? "异常" : "待检"))")
         .onHover { inside in
             if inside {
+                hoverGen += 1
                 if hoveredID != cell.id { GuardHaptics.scrubDetent() }
                 hoveredID = cell.id
-            } else if hoveredID == cell.id {
-                hoveredID = nil
+            } else if hoveredID == cell.id && !gridHovered {
+                scheduleClearHover()
             }
         }
     }
@@ -5813,6 +5828,7 @@ struct TelemetryMatrixGrid: View {
         // One row per check group, in group order; each cell's sweep index runs across all rows.
         let groupIndices = Array(Set(cells.map(\.groupIndex))).sorted()
         let completionOrder = cells.sorted { ($0.checkedAt ?? .infinity) < ($1.checkedAt ?? .infinity) }.map(\.id)
+        let showFooter = hoveredCell != nil || isScanning
 
         GuardCard(padding: 12, accent: failedCount > 0 ? theme.danger : (isGuarded ? theme.accent : nil)) {
             VStack(alignment: .leading, spacing: 8) {
@@ -5821,7 +5837,7 @@ struct TelemetryMatrixGrid: View {
                         ? ((tl.date.timeIntervalSinceReferenceDate * 14.0).truncatingRemainder(dividingBy: 28.0) - 2.0)
                         : -10.0
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 0) {
                         ForEach(groupIndices, id: \.self) { gIdx in
                             let row = cellsInGroup(gIdx)
                             let gOffset = cells.filter { $0.groupIndex < gIdx }.count
@@ -5833,11 +5849,12 @@ struct TelemetryMatrixGrid: View {
                                     .foregroundStyle(.white.opacity(0.50))
                                     .frame(width: 34, alignment: .leading)
 
-                                HStack(spacing: 4.5) {
+                                HStack(spacing: 0) {
                                     ForEach(Array(row.enumerated()), id: \.element.id) { localIdx, cell in
                                         matrixCellView(cell: cell, globalIdx: gOffset + localIdx, wavePos: wavePos, completionRank: completionOrder.firstIndex(of: cell.id) ?? 0)
                                     }
                                 }
+                                .padding(.leading, -2.25)
                                 Spacer(minLength: 4)
                                 Text("\(rowPassed)/\(row.count)")
                                     .font(.system(size: 9, weight: .semibold, design: .monospaced))
@@ -5845,9 +5862,18 @@ struct TelemetryMatrixGrid: View {
                             }
                         }
                     }
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        gridHovered = inside
+                        if inside {
+                            hoverGen += 1
+                        } else {
+                            scheduleClearHover()
+                        }
+                    }
                 }
 
-                if hoveredCell != nil || isScanning {
+                if showFooter {
                     HStack(spacing: 6) {
                         LiveSignalBarsGlyph(active: isGuarded || isScanning, emergency: failedCount > 0, animating: isScanning)
                         if let hovered = hoveredCell {
@@ -5872,7 +5898,7 @@ struct TelemetryMatrixGrid: View {
                     .transition(.opacity)
                 }
             }
-            .animation(motion ? GuardTokens.tap : nil, value: hoveredID)
+            .animation(motion ? GuardTokens.tap : nil, value: showFooter)
         }
         .onAppear { appeared = true }
     }
