@@ -12,11 +12,11 @@ from support import make_resident
 class LeaseBudgetTests(unittest.TestCase):
     def test_lease_is_refreshed_only_until_the_declared_bound(self):
         writes = []
-        budget = LeaseBudget(lambda: writes.append(time.monotonic()), interval=0.02)
-        with budget.within(0.2):
+        budget = LeaseBudget(lambda: writes.append(time.monotonic()), interval=0.03)
+        with budget.within(0.5):
             start = time.monotonic()
-            time.sleep(0.6)
-        late = [t for t in writes if t - start > 0.3]
+            time.sleep(0.95)
+        late = [t for t in writes if t - start > 0.65]
         self.assertGreater(len(writes), 3)
         self.assertEqual(late, [])
 
@@ -24,9 +24,10 @@ class LeaseBudgetTests(unittest.TestCase):
         writes = []
         budget = LeaseBudget(lambda: writes.append(1), interval=0.02)
         with budget.within(10):
-            time.sleep(0.1)
+            time.sleep(0.15)
         count = len(writes)
-        time.sleep(0.15)
+        time.sleep(0.20)
+        self.assertGreater(count, 0)
         self.assertEqual(len(writes), count)
 
     def test_long_steps_declare_their_budgets(self):

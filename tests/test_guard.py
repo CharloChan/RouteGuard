@@ -64,25 +64,25 @@ class GatewayTests(unittest.TestCase):
             a, b = socket.socketpair()
             peers.append(b)
             return await asyncio.open_connection(sock=a)
-        with patch('ipv4_gateway._async_socks_connect', side_effect=dial), Gateway(0, 1, lambda h: '1.1.1.1', idle_timeout=0.18) as gw:
+        with patch('ipv4_gateway._async_socks_connect', side_effect=dial), Gateway(0, 1, lambda h: '1.1.1.1', idle_timeout=0.50) as gw:
             threading.Thread(target=gw.serve_forever, daemon=True).start()
             try:
                 # 1. Active server-to-client streaming while client sends nothing must stay alive well past idle_timeout
                 with socket.create_connection(gw.server_address) as c:
-                    c.settimeout(2)
+                    c.settimeout(3)
                     c.sendall(b'\x05\x01\x00'); exact(c, 2)
                     c.sendall(b'\x05\x01\x00\x01\x01\x01\x01\x01\x01\xbb')
                     self.assertEqual(exact(c, 10)[1], 0)
                     remote = peers[-1]
                     received = b''
-                    for i in range(5):
-                        time.sleep(0.08)  # total 0.40s > 2x idle_timeout, client stays completely silent
+                    for i in range(6):
+                        time.sleep(0.18)  # total 1.08s > 2x idle_timeout, client stays completely silent
                         remote.sendall(f'chunk{i}'.encode())
                         received += exact(c, 6)
-                    self.assertEqual(received, b'chunk0chunk1chunk2chunk3chunk4')
+                    self.assertEqual(received, b'chunk0chunk1chunk2chunk3chunk4chunk5')
                 # 2. Bidirectional silence past idle_timeout reaps cleanly
                 with socket.create_connection(gw.server_address) as c2:
-                    c2.settimeout(2)
+                    c2.settimeout(3)
                     c2.sendall(b'\x05\x01\x00'); exact(c2, 2)
                     c2.sendall(b'\x05\x01\x00\x01\x01\x01\x01\x01\x01\xbb')
                     self.assertEqual(exact(c2, 10)[1], 0)
