@@ -5,7 +5,7 @@
 首个正式发布版本，提供完整的固定双跳链路保护、原生 SwiftUI 控制端与自包含 `.dmg` 分发安装包。
 
 ### 核心保护与后台能力
-- **UID 物理锁 + 原订阅分流零干扰**：内核级阻止本机普通用户进程直出公网，受保护桌面应用与原生 CLI（如 `claude`、`codex`，最多 16 项）及其自动学习的服务域名锁定固定双跳出口（TCP / 固定端口 Hysteria2 → 落地，独立 IPv4 DoH，禁 UDP），其余日常应用沿用原代理规则。
+- **UID 物理锁 + 原分流零干扰**：内核级阻止本机普通用户进程直出公网，受保护桌面应用（含签名及按哈希锁定的自签名 `.app`）与原生 CLI（最多 16 项）及其自动学习的服务域名锁定固定双跳出口（前置/落地支持 `VLESS / Trojan / SS / VMess / SOCKS5 / HTTP` TCP 节点，前置另支持固定单端口 `Hysteria2`，独立 IPv4 DoH，禁 UDP），其余日常应用与局域网沿用原代理规则。
 - **多 Mihomo 代理核心对接**：自动探测并支持 Clash Verge、Clash Party / Mihomo Party、Clash Nyanpasu、FlClash，以及自定义控制端路径与密钥。
 - **故障零泄漏与休眠唤醒守护**：集成官方 Santa 启动拦截、`SleepFence` 原生 IOKit 休眠唤醒冻结、独立无头 Chrome（含 Chromium / Brave / Edge）WebRTC & DNS 启动自检、可调故障冷却时长与闲置自动退出。
 

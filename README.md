@@ -11,8 +11,8 @@
 
 <p align="center"><img src="docs/images/main.png" width="420" alt="线路保护 v1.0.0 主界面：保护中，固定双跳链路与出口 IP"></p>
 
-面向 Apple Silicon macOS 14+ 与 Mihomo / Clash（TUN 模式，支持 Clash Verge / Clash Party / Clash Nyanpasu / FlClash）的**固定双跳链路与防泄漏常驻保护系统**。
-支持自由选择受保护的签名桌面应用（`.app`）与独立原生命令行工具（如 `claude`、`codex` 等，最多 16 项），采用 **UID 物理锁 + 完整保留原 Clash 订阅分流** 架构：普通用户进程内核级禁直出公网（区域网路照常可用），UU远程 / 国内直连 / 自定义分流组 100% 遵循原 Clash 规则；受保护目标（含其服务域名）强制锁定固定双跳（TCP / 固定端口 Hysteria2 → 落地）、独立 IPv4 DoH、官方 Santa 执行拦截、原生 IOKit 休眠唤醒守护、`kqueue` 主核心监控及独立无头 Chrome 自检。
+面向 Apple Silicon macOS 14+ 与 Mihomo / Clash 系代理客户端（TUN 模式，支持 Clash Verge / Clash Party / Clash Nyanpasu / FlClash 及自定义控制端）的**固定双跳链路与防泄漏常驻保护系统**。
+支持自由选择受保护的桌面应用（含开发者签名与按哈希锁定的自签名 `.app`）与独立原生命令行工具（CLI，最多 16 项），采用 **UID 物理锁 + 完整保留原代理分流** 架构：普通用户进程内核级禁直出公网（局域网照常可用），远程桌面、直连规则与自定义分流组 100% 遵循原有代理配置；受保护目标（含其自动学习的服务域名）强制锁定固定双跳出口、独立 IPv4 DoH、官方 Santa 执行拦截、原生 IOKit 休眠唤醒守护、`kqueue` 主核心监控及独立无头浏览器（Chrome / Chromium / Brave / Edge）启动自检。
 
 ## 工作原理
 
@@ -27,7 +27,10 @@ flowchart LR
 
 ## 使用前须知
 
-本软件会以 root 身份安装 LaunchDaemon、修改 PF 防火墙并写入 Santa 规则；保护期间一旦判定故障会**整机断网**。请先读完 [docs/USAGE.md](docs/USAGE.md)，并记住紧急恢复入口：
+本软件会以 root 身份安装 LaunchDaemon、写入独立 PF 防火墙锚点并管理自有 Santa 规则；保护期间一旦判定故障会**整机断网**并锁定受保护目标。请先阅读 [docs/USAGE.md](docs/USAGE.md)，并记住随时可用的紧急恢复入口：
+
+- **应用内一键恢复**：打开「偏好设置 → 通用 → 维护与恢复」即可执行**紧急恢复网络**或**完整卸载**；
+- **命令行离线恢复**（源码目录或应用包内置工具）：
 
 ```zsh
 ./scripts/emergency_recover.command
@@ -35,15 +38,20 @@ flowchart LR
 
 按 [MIT License](LICENSE) 以「现状」提供，不附任何担保。
 
-## 前置条件
+## 前置条件与支持协议
 
 打开应用后的「环境准备」清单或运行 `./scripts/install.command --check-only` 会逐项检查：
 
-- Apple Silicon Mac（macOS 14.0 及以上）、管理员帐户与 Xcode 命令行工具（`xcode-select --install`）
-- [Clash Verge](https://github.com/clash-verge-rev/clash-verge-rev/releases)（或 Clash Party / Clash Nyanpasu / FlClash）：服务模式 + TUN 已开启
+- Apple Silicon Mac（macOS 14.0 及以上）、管理员账户与 Xcode 命令行工具（`xcode-select --install`）
+- Mihomo / Clash 系代理客户端（[Clash Verge](https://github.com/clash-verge-rev/clash-verge-rev/releases) / Clash Party / Clash Nyanpasu / FlClash 等）：服务模式 + TUN 已开启
 - [Santa](https://github.com/northpolesec/santa/releases)：系统扩展已启用、已授予完全磁盘访问
-- Google Chrome（或 Chromium / Brave / Edge，启动自检用）
-- 一条固定双跳线路：前置（TCP 型或固定端口 Hysteria2）+ 落地节点
+- 独立无头自检浏览器：Google Chrome / Chromium / Brave / Microsoft Edge 任一即可
+- 一条固定双跳线路（前置节点 → 落地节点）：
+
+| 角色 | 支持协议 | 校验约束 |
+| :--- | :--- | :--- |
+| **前置节点** | `VLESS`、`Trojan`、`Shadowsocks (SS)`、`VMess`、`SOCKS5`、`HTTP`（TCP 传输），以及固定单端口 `Hysteria2` | 须开启证书验证（不接受 `skip-cert-verify: true`）；Hysteria2 仅限单 IP 单端口（不支持跳端口） |
+| **落地节点** | `VLESS`、`Trojan`、`Shadowsocks (SS)`、`VMess`、`SOCKS5`、`HTTP`（TCP 传输） | 暂不支持 WS / gRPC 传输层、插件 / smux，以及其他 UDP 协议（以便 PF 防火墙锁死单一固定端点） |
 
 ## 安装与分发
 
@@ -53,7 +61,7 @@ flowchart LR
 ## 目录结构
 
 ```text
-├── daemon/            # 常驻保护核心后端（事件驱动调度、异步 IPv4 DoH 网关、独立 Chrome CDP 自检）
+├── daemon/            # 常驻保护核心后端（事件驱动调度、异步 IPv4 DoH 网关、独立无头浏览器 CDP 自检）
 ├── helpers/           # 原生系统组件源码（SleepFence.swift、GuardExecCanary.c）
 ├── app/               # 原生 SwiftUI macOS 控制端（线路保护.app 源码与单元测试）
 ├── scripts/           # 统一构建、安装升级、恢复、卸载入口
@@ -104,9 +112,9 @@ python3 -m unittest
 
 ## English
 
-RouteGuard v1.0.0 keeps chosen macOS apps and command-line tools on one fixed two-hop route (front node → landing node) on top of Clash Verge / Mihomo-family clients in TUN mode, and blocks them if anything would let their traffic leave another way. Everything else keeps following your Clash rules unchanged.
+RouteGuard v1.0.0 keeps chosen macOS apps (signed or hash-locked self-signed) and native command-line tools on one fixed two-hop route (front node → landing node) on top of Mihomo / Clash-family clients in TUN mode, and cuts off traffic + locks launch if anything would leak outside that exit. Everyday apps and LAN traffic keep following your existing proxy rules unchanged.
 
-- **Requires:** Apple Silicon Mac running macOS 14+, an administrator account, Xcode Command Line Tools, Clash Verge (or Clash Party / Nyanpasu / FlClash) in service + TUN mode, Santa (system extension + Full Disk Access), Google Chrome (or Chromium/Brave/Edge), and a front node (TCP-based or fixed-port Hysteria2) plus a landing node. Check with `./scripts/install.command --check-only` or the in-app readiness checklist.
+- **Requires:** Apple Silicon Mac running macOS 14+, an administrator account, Xcode Command Line Tools, a Mihomo / Clash-family client (Clash Verge, Clash Party, Clash Nyanpasu, FlClash, or custom controller) in service + TUN mode, Santa (system extension + Full Disk Access), a Chromium-based browser (Chrome / Chromium / Brave / Edge) for isolated pre-start WebRTC & DNS verification, and a two-hop chain (`VLESS`, `Trojan`, `SS`, `VMess`, `SOCKS5`, or `HTTP` over TCP for front/landing; fixed single-port `Hysteria2` is also supported as front). Check with `./scripts/install.command --check-only` or the in-app readiness checklist.
 - **Install or upgrade:** download `RouteGuard-1.0.0-arm64.dmg` from [GitHub Releases](https://github.com/CharloChan/RouteGuard/releases/latest) (or build locally), drag `线路保护.app` into `/Applications` (on first launch, allow it once in System Settings → Privacy & Security → Open Anyway) and use the in-app privileged backend installer, or install from source with `./scripts/install.command`.
-- **Risks:** it installs a root LaunchDaemon, changes PF firewall rules and adds Santa rules; on a fault it cuts the whole Mac off the network. Recover with `./scripts/emergency_recover.command`; remove with `./scripts/uninstall.command`.
+- **Risks:** it installs a root LaunchDaemon, manages an isolated PF anchor and Santa rules; on a fault it cuts the Mac off the network and locks protected targets. Recover or uninstall anytime via Settings → General → Maintenance & Recovery, or `./scripts/emergency_recover.command` / `./scripts/uninstall.command`.
 - The app UI and [docs/USAGE.md](docs/USAGE.md) are in Chinese. Provided as is under the [MIT License](LICENSE), without warranty. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
