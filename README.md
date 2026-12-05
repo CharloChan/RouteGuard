@@ -5,6 +5,7 @@
   <a href="https://github.com/CharloChan/RouteGuard/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/CharloChan/RouteGuard/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-22272E?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
+  <a href="https://linux.do/"><img src="https://img.shields.io/badge/community-LINUX%20DO-1C1C1E?style=flat-square" alt="LINUX DO Community"></a>
 </p>
 
 [English](#english) · [日常使用](docs/USAGE.md) · [更新日志](CHANGELOG.md) · [安全回报](SECURITY.md)
@@ -108,7 +109,7 @@ python3 -m unittest
 - 参与贡献：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 安全问题回报：[SECURITY.md](SECURITY.md)
 
-**第三方致谢**：内嵌 [PyYAML](daemon/vendor/PyYAML-LICENSE.txt)（MIT License）；系统执行拦截依赖 [North Pole Security Santa](https://github.com/northpolesec/santa)；代理分流协同支持 Mihomo / Clash 生态。
+**第三方致谢与社区**：内嵌 [PyYAML](daemon/vendor/PyYAML-LICENSE.txt)（MIT License）；系统执行拦截依赖 [North Pole Security Santa](https://github.com/northpolesec/santa)；代理分流协同支持 Mihomo / Clash 生态；欢迎在 [LINUX DO](https://linux.do/) 社区交流讨论。
 
 ## English
 
