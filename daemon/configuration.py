@@ -50,15 +50,23 @@ def provider_runtime(m):
 
 def provider_runtime_dirs(m):
     """Ordered fallback directories for Clash/Mihomo provider caches across major macOS clients."""
-    dirs=[provider_runtime(m)]
+    dirs=[]
+    orig=m.get('originalConfig')
+    if orig:
+        dirs.append(Path(orig).parent)
+    pr=provider_runtime(m)
+    if pr not in dirs:dirs.append(pr)
     home=m.get('home') or (str(Path('/Users')/m['user']) if m.get('user') else None)
     if home:
         h=Path(home)
         for cand in (
             h/'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev',
-            h/'Library/Application Support/mihomo-party',
+            h/'Library/Application Support/clash-party/work',
             h/'Library/Application Support/clash-party',
+            h/'Library/Application Support/mihomo-party/work',
+            h/'Library/Application Support/mihomo-party',
             h/'Library/Application Support/clash-nyanpasu',
+            h/'Library/Application Support/com.follow.clash',
             h/'.config/mihomo',
             h/'.config/clash',
         ):
@@ -291,6 +299,13 @@ def overlay_from(original,m):
     if any(x.get('name')=='GUARD_FIXED_V4' for x in original.get('proxies',[])):raise ValueError('原配置含保留节点名称')
     overlay.setdefault('proxies',[]).append({'name':'GUARD_FIXED_V4','type':'socks5','server':'127.0.0.1','port':m['gatewayPort'],'udp':False})
     overlay['rules']=priority_rule_lines(m)+original.get('rules',[]);overlay['find-process-mode']='always';overlay['ipv6']=False;overlay['mode']='rule'
+    # Persist fake-ip mappings across overlay/restore reloads so non-protected long-lived
+    # daemons (e.g. UURemoteServer) do not lose cached 198.18.x.x -> hostname entries.
+    profile_cfg=overlay.get('profile')
+    if not isinstance(profile_cfg,dict):
+        profile_cfg={}
+        overlay['profile']=profile_cfg
+    profile_cfg['store-fake-ip']=True
     # Preserve original Clash DNS for non-protected split-tunnel traffic (e.g. domestic DIRECT apps),
     # while enforcing fake-ip + ipv6:false so protected targets hand raw hostnames to GUARD_FIXED_V4
     # without ever touching domestic DNS resolvers.
@@ -324,8 +339,12 @@ def prepare_candidate(m,args,core=BASE/'mihomo',parent=BASE):
                 while time.monotonic()<end:
                     try:
                         from guardlib import IPC
-                        conn=IPC(str(folder/'core.sock'),m['uid']);conn.request('GET','/version');res=conn.getresponse();res.read();conn.close()
-                        if res.status==200:break
+                        conn=IPC(str(folder/'core.sock'),m['uid'])
+                        try:
+                            conn.request('GET','/version');res=conn.getresponse();res.read()
+                            if res.status==200:break
+                        finally:
+                            conn.close()
                     except OSError:pass
                     if proc.poll() is not None:raise ValueError('候选链路核心启动失败')
                     time.sleep(.1)
@@ -385,7 +404,8 @@ def refresh_bundle(bundle, learned=None):
             raise ValueError('读取期间 Clash 主配置发生变化，请重新启用')
 
     updated_apps = []
-    prefixes_changed = False
+    companions_changed = False
+    domains_changed = False
     for saved in apps:
         fresh = inspect_app(saved['path'], m, include_companions=True)
         if saved.get('kind') == 'cli':
@@ -402,7 +422,7 @@ def refresh_bundle(bundle, learned=None):
         else:
             item.pop('extraPrefixes', None)
         if new_extra != old_extra:
-            prefixes_changed = True
+            companions_changed = True
         sources = (('declaredDomains', fresh.get('declaredDomains') or []),
                    ('learnedDomains', (learned or {}).get(saved['path'], saved.get('learnedDomains') or [])))
         for key, value in sources:
@@ -412,22 +432,24 @@ def refresh_bundle(bundle, learned=None):
             else:
                 item.pop(key, None)
             if value != list(saved.get(key) or []):
-                prefixes_changed = True
+                domains_changed = True
         updated_apps.append(item)
 
+    apps_changed = companions_changed or domains_changed
     probe_manifest = {**m, 'apps': updated_apps}
     overlay = overlay_from(original, probe_manifest)
-    if not prefixes_changed and not rebased and overlay == bundle['overlay']:
+    if not apps_changed and not rebased and overlay == bundle['overlay']:
         return []
 
-    if prefixes_changed:
+    if apps_changed:
         m['apps'] = updated_apps
+    if companions_changed:
         m['appInventoryDigest'] = digest(inventory(probe_manifest))
     if rebased:
         m['originalHash'] = sha
         m['sourceHashes'] = hashes
     bundle['overlay'] = overlay
-    return [name for name, flag in (('baseline', rebased), ('apps', prefixes_changed)) if flag] or ['overlay']
+    return [name for name, flag in (('baseline', rebased), ('apps', apps_changed)) if flag] or ['overlay']
 
 
 def public_candidate(candidate):

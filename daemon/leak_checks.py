@@ -143,7 +143,7 @@ _UID_PROBE_SCRIPT = """import concurrent.futures,json,secrets,socket,struct,subp
 iface=sys.argv[1]
 dns_targets=json.loads(sys.argv[2])
 def tcp():
- p=subprocess.run(['/usr/bin/curl','-q','-k','--noproxy','*','--interface',iface,'--connect-timeout','1.5','--max-time','2','--output','/dev/null','--write-out','%{http_code}','https://1.1.1.1/cdn-cgi/trace'],text=True,capture_output=True,timeout=3)
+ p=subprocess.run(['/usr/bin/curl','-q','-k','--noproxy','*','--interface',iface,'--connect-timeout','1.5','--max-time','2','--output','/dev/null','--write-out','%{http_code}','https://1.1.1.1/cdn-cgi/trace'],text=True,capture_output=True,timeout=4)
  return p.stdout.strip() not in ('','000') or p.returncode==0
 def dns_one(srv):
  tx=secrets.randbelow(65536);name='guard-'+secrets.token_hex(5)+'.example.com'
@@ -179,7 +179,7 @@ def _uid_probe(m, dns_targets):
         ['/usr/bin/python3', '-I', '-c', _UID_PROBE_SCRIPT, m['interface'], json.dumps(dns_targets)],
         capture_output=True,
         text=True,
-        timeout=6,
+        timeout=8,
         cwd='/tmp',
         user=int(m['uid']),
         group=int(m['gid']),

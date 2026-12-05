@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from health import CheckFailure, Health, describe
-from launch_gate import FILEINFO_BATCH, LaunchGate
+from launch_gate import FILEINFO_BATCH, LaunchGate, LaunchGateInventoryDrift
 import leak_checks
 import test_probing
 from support import make_resident
@@ -84,6 +84,79 @@ class EffectiveRulesTests(unittest.TestCase):
         g, _ = self.gate([timeout, timeout])
         with self.assertRaises(subprocess.TimeoutExpired):
             g.effective_rules(['/p'])
+
+    def test_verify_blocked_caches_fileinfo_tolerates_dir_mtime_and_detects_binary_drift(self):
+        import protected_apps
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / 'Demo.app' / 'Contents' / 'MacOS'
+            app_dir.mkdir(parents=True)
+            bin_path = app_dir / 'Demo'
+            bin_path.write_bytes(b'binary-v1')
+            digest = protected_apps.sha256_file(bin_path)
+            manifest = {'apps': [{'kind': 'app', 'path': str(Path(tmp) / 'Demo.app'), 'executable': str(bin_path)}]}
+            items = [{'path': str(bin_path), 'signingID': '', 'sha256': digest, 'scopedSigningID': False}]
+
+            g = LaunchGate(manifest)
+            g.catalog = Path(tmp) / 'protected-executables.json'
+            g.catalog.write_text(json.dumps(items))
+            g.available = Mock()
+            g.check_foreign = Mock()
+            g.owned = lambda: [{'rule_type': 'BINARY', 'identifier': digest, 'policy': 'SILENT_BLOCKLIST'}]
+            g.exported = g.owned
+            g.denial_test = Mock()
+            g._inventory_stat = protected_apps.inventory_stat_signature(manifest, items)
+            g.effective_rules = Mock(return_value=[{'Rule': 'Blocked (Binary)'}])
+
+            # First verify(True) runs effective_rules and caches stat signature
+            g.verify(True, proof=False)
+            self.assertEqual(g.effective_rules.call_count, 1)
+
+            # Second verify(True) within interval with unchanged stat skips effective_rules
+            g.verify(True, proof=False)
+            self.assertEqual(g.effective_rules.call_count, 1)
+
+            # force_fileinfo=True always re-queries effective_rules
+            g.verify(True, proof=False, force_fileinfo=True)
+            self.assertEqual(g.effective_rules.call_count, 2)
+
+            # Harmless directory mtime bump with identical inventory refreshes stat without tripping
+            (app_dir / 'unrelated.tmp').write_text('x')
+            with patch('launch_gate.inventory', return_value=items):
+                g.verify(True, proof=False)
+
+            # Modifying the binary itself raises LaunchGateInventoryDrift with diagnostic detail
+            bin_path.write_bytes(b'binary-v2-longer')
+            with patch('launch_gate.inventory', return_value=[{**items[0], 'sha256': 'newdigest'}]):
+                with self.assertRaises(LaunchGateInventoryDrift) as ctx:
+                    g.verify(True, proof=False)
+            self.assertIn('Application effective execution decision is not BLOCK', str(ctx.exception))
+            self.assertIn('发生变化', str(ctx.exception))
+
+            # Non-BLOCK effective rule on unchanged file reports the exact rule detail
+            bin_path.write_bytes(b'binary-v1')
+            g._inventory_stat = protected_apps.inventory_stat_signature(manifest, items)
+            g.effective_rules = Mock(return_value=[{'Rule': 'Allowed (SigningID)'}])
+            with self.assertRaises(RuntimeError) as ctx2:
+                g.verify(True, proof=False, force_fileinfo=True)
+            self.assertIn('Allowed (SigningID)', str(ctx2.exception))
+
+    def test_wake_recheck_drops_both_probe_and_business_doh_connections(self):
+        fixture = test_probing.ResidentProbeTierTests('test_tiered_tick_skips_structure_check_between_intervals_and_wakes_on_network_event')
+        self.addCleanup(fixture.doCleanups)
+        r = fixture._resident()
+        order = Mock()
+        r.gateway.resolve.close = order.probe_close
+        r.business_gateway = Mock()
+        r.business_gateway.resolve.close = order.biz_close
+        r.verified_exit_samples = order.probe
+        order.probe.side_effect = StopIteration
+        r.emit = Mock(); r.gatecheck = Mock(); r.baseline_unchanged = Mock(); r.check_structure = Mock()
+        r.fw.maintenance = 'same'
+        with tempfile.TemporaryDirectory() as tmp, patch('resident.RUN', Path(tmp)), patch('resident.write_lease'), \
+                patch('resident.physical_network', return_value='same'), patch('resident.close_protected_connections'), \
+                patch('resident.transition'), patch('resident.fence_rules'), self.assertRaises(StopIteration):
+            r._recheck_hold()
+        self.assertEqual([c[0] for c in order.mock_calls], ['probe_close', 'biz_close', 'probe'])
 
 
 class DNSFollowsExitRuleTests(unittest.TestCase):

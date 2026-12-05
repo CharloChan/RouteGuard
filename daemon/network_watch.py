@@ -52,7 +52,17 @@ class NetworkWatcher:
             proc.stdin.write(commands)
             proc.stdin.flush()
         except OSError:
-            proc.kill()
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
+            try:
+                proc.kill()
+                proc.wait(timeout=1.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
             return False
 
         self._proc = proc
@@ -72,10 +82,15 @@ class NetworkWatcher:
                     break
                 if 'notification callback' in text or 'changedKey' in text:
                     self.changed.set()
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             self.active = False
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
 
     def consume_change(self):
         if self.changed.is_set():
@@ -87,7 +102,9 @@ class NetworkWatcher:
         self._stop.set()
         self.active = False
         proc = self._proc
+        thread = self._thread
         self._proc = None
+        self._thread = None
         if proc is not None:
             try:
                 if proc.stdin:
@@ -100,8 +117,16 @@ class NetworkWatcher:
             except (OSError, subprocess.TimeoutExpired):
                 try:
                     proc.kill()
-                except OSError:
+                    proc.wait(timeout=1.5)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=1.0)
+            try:
+                if proc.stdout and not proc.stdout.closed:
+                    proc.stdout.close()
+            except (OSError, ValueError):
+                pass
 
 
 class CoreProcessWatcher:

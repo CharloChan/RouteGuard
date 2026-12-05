@@ -19,7 +19,7 @@ actor TestSender {
             for _ in 0..<200 { if !store.busy { return }; try await Task.sleep(nanoseconds: 10_000_000) }
             fatalError("operation did not settle")
         }
-        let json = #"{"phase":"PAUSED","recoveryRevision":49,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
+        let json = #"{"phase":"PAUSED","recoveryRevision":50,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
         let base = try JSONDecoder().decode(LiveSnapshot.self, from: Data(json.utf8))
         let s = LiveStore(autoRefresh: false); s.receive(base)
         check(s.dailyReady && s.canArm && s.canProbe, "installed closed Chrome can start")
@@ -135,6 +135,16 @@ actor TestSender {
         cliStore.draft.apps.insert(claudeCLI.path)
         check(cliStore.suggestedSiblingTargets.isEmpty, "once sibling is selected, pairing hint disappears")
 
+        // Self-signed / ad-hoc desktop apps (empty teamID) are supported as hash-locked apps without triggering false sibling hints
+        let selfSignedApp = ProtectedApplication(kind: "app", path: "/Applications/T3 Code (Beta).app", name: "T3 Code (Beta)", bundleID: "com.t3tools.t3code", teamID: "", executable: "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)", matchPrefix: nil, eligible: true, reason: "")
+        check(cliStore.supports(selfSignedApp) && selfSignedApp.isHashLockedApp && !selfSignedApp.isCLI, "self-signed desktop apps are supported as hash-locked targets")
+        var p4Self = p4
+        p4Self.protectedApps = [selfSignedApp]
+        p4Self.catalog = ConfigurationCatalog(revision: "r3", nodes: base.catalog!.nodes, apps: [selfSignedApp, claudeCLI], warnings: [], ruleCount: 401)
+        let selfStore = LiveStore(autoRefresh: false)
+        selfStore.receive(p4Self)
+        check(selfStore.suggestedSiblingTargets.isEmpty, "empty teamID never triggers spurious sibling pairing")
+
         // Login Item (user LaunchAgent) enable/disable roundtrip
         let tmpAgents = FileManager.default.temporaryDirectory.appendingPathComponent("rg-agents-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmpAgents) }
@@ -202,7 +212,58 @@ actor TestSender {
         // Backend reasons read as Chinese; a trailing detail is kept, unknown text is shown unchanged.
         check(readableReason("PF verification failed") == "防火墙规则校验失败", "exact reason translated")
         check(readableReason("fixed core not ready: timeout") == "固定链路核心未就绪：timeout", "detail kept after translation")
+        check(readableReason("Application effective execution decision is not BLOCK: 1 file changed") == "应用启动未被拦截：1 file changed", "block mismatch detail kept after translation")
+        check(readableReason("monitor-lease-expired").contains("睡眠守护"), "monitor-lease-expired translated")
+        check(readableReason("DNS failed") == "线路 DNS 解析失败", "DNS failed translated")
         check(readableReason("something new") == "something new", "unknown reason shown as is")
+        check(eventName("APP_UPDATED_ON_STOP_REPREPARED").contains("重新核验"), "new stop-update event translated")
+        check(eventName("DOMAIN_REMOVED").contains("已学网域"), "domain-remove event translated")
+        check(eventName("PROXY_CLIENT_UPDATED").contains("代理核心"), "proxy-client-updated event translated")
+
+        // Universal Mihomo proxy client summary decoding & paused-only switch dispatch
+        let proxyBox = ActionBox()
+        let proxyStore = LiveStore(autoRefresh: false, send: { action, _ in
+            proxyBox.actions.append(action)
+            var updated = base
+            updated.proxyClient = ProxyClientSummary(id: "mihomo-party", name: "Clash Party / Mihomo Party", controller: "127.0.0.1:9090", originalConfig: "/Users/alice/config.yaml", tun: "utun88", corePath: nil, hasSecret: true)
+            return updated
+        })
+        proxyStore.receive(base)
+        proxyStore.selectProxyClient(id: "mihomo-party")
+        try await settled(proxyStore)
+        check(proxyBox.actions == ["proxy-select"] && proxyStore.snapshot?.proxyClient?.id == "mihomo-party", "selectProxyClient dispatches proxy-select while paused")
+        check(eventName("RECOVERY_WAITING_FOR_NETWORK").contains("等待物理网络就绪"), "recovery wait event translated")
+
+        // Live progress polling works during arm, and domain-remove / domain-clear dispatch cleanly while PAUSED.
+        var checkingMut = base; checkingMut.phase = "BROWSER_CHECKING"; checkingMut.browser?.active = true
+        var guardedMut = base; guardedMut.phase = "GUARDED"
+        let checkingSnap = checkingMut
+        let guardedDone = guardedMut
+        let progressStore = LiveStore(autoRefresh: false, send: { action, _ in
+            if action == "arm" {
+                try await Task.sleep(nanoseconds: 150_000_000)
+                return guardedDone
+            }
+            return checkingSnap
+        })
+        progressStore.receive(base)
+        progressStore.perform("arm")
+        await progressStore.refresh()
+        check(progressStore.phase == "BROWSER_CHECKING", "status progress poll updates UI while arm is in flight")
+        try await settled(progressStore)
+        check(progressStore.phase == "GUARDED", "arm final reply wins over in-flight progress polls")
+
+        let dmBox = ActionBox()
+        let dmStore = LiveStore(autoRefresh: false, send: { action, _ in
+            dmBox.actions.append(action)
+            return base
+        })
+        dmStore.receive(base)
+        dmStore.removeLearnedDomain(app: business, host: "auth.openai.com")
+        try await settled(dmStore)
+        dmStore.clearLearnedDomains(app: business)
+        try await settled(dmStore)
+        check(dmBox.actions == ["domain-remove", "domain-clear"], "domain management IPC actions dispatch cleanly")
         // Every check group has a matrix row label.
         check(CheckGroup.all.allSatisfy { !$0.shortTitle.isEmpty } && Set(CheckGroup.all.map(\.shortTitle)).count == CheckGroup.all.count, "matrix row per group")
         // Sun position for the day/night side: solstice declination and noon longitude within ~2°.
@@ -238,6 +299,52 @@ actor TestSender {
         check(GuardGeoEngine.smartHopHeadline(iso: "US", displayName: "US-DMIT-LAX", sameCountry: true) == "DMIT", "same-country skips redundant ISO prefix")
         check(GuardGeoEngine.smartHopHeadline(iso: "HK", displayName: "🇭🇰 HKG01", sameCountry: false) == "HK", "cross-country keeps 2-letter ISO")
         check(GuardGeoEngine.smartHopHeadline(iso: "SG", displayName: "🇸🇬 新加坡 01", sameCountry: true) == "SG", "non-ASCII name falls back cleanly to ISO")
+        check(GuardGeoEngine.smartHopHeadline(iso: "US", displayName: "🇺🇸 落地-Verizon(主用)", sameCountry: true) == "VERIZON", "7-letter carrier callsign is preserved without awkward truncation")
+
+        // Unified compact status titles, honest About status, draft preset cycling, unread faults, and single-source nav
+        let uiStore = LiveStore(autoRefresh: false)
+        var uiSnap = base
+        uiSnap.faultHistoryCount = 3
+        uiSnap.phase = "GUARDED"
+        uiStore.seenFaultCount = -1
+        uiStore.receive(uiSnap)
+        check(!uiStore.hasUnreadFaults, "historical faults already present at startup do not leave permanent alert dot while guarded")
+        uiSnap.faultHistoryCount = 4
+        uiStore.receive(uiSnap)
+        check(uiStore.hasUnreadFaults, "new fault increments unread fault indicator")
+        uiStore.markFaultsSeen()
+        check(!uiStore.hasUnreadFaults, "opening activity/faults marks historical faults read")
+        uiSnap.phase = "COOLDOWN"; uiSnap.reason = "DNS failed"; uiStore.receive(uiSnap)
+        check(uiStore.compactStatusTitle == "断网冷却" && uiStore.activeFaultSummary == "线路 DNS 解析失败", "cooldown exposes compact title and translated fault reason")
+        check(!uiStore.aboutStatusSubtitle.contains("保护已就绪"), "about status never reports ready during cooldown")
+        uiSnap.phase = "ORDINARY_LOCKED"; uiStore.receive(uiSnap)
+        check(uiStore.compactStatusTitle == "应用已锁定" && uiStore.aboutStatusSubtitle.contains("应用已锁定"), "ordinary locked is never mislabeled as standby or ready")
+        uiSnap.phase = "WAITING_FOR_CORE"; uiStore.receive(uiSnap)
+        check(uiStore.compactStatusTitle == "等待核心", "waiting for core has distinct compact title")
+        uiSnap.phase = "WAITING_FOR_NETWORK"; uiStore.receive(uiSnap)
+        check(uiStore.compactStatusTitle == "等待联网", "waiting for network has distinct compact title")
+        uiSnap.phase = "RESTORING"; uiStore.receive(uiSnap)
+        check(uiStore.compactStatusTitle == "恢复联网中", "restoring has distinct compact title")
+        uiSnap.phase = "SLEEP_HOLD"; uiSnap.holdKind = "network"; uiStore.receive(uiSnap)
+        check(uiStore.compactStatusTitle == "网络冻结", "network hold distinguishes itself from sleep hold")
+        uiSnap.holdKind = nil; uiStore.receive(uiSnap)
+        check(uiStore.compactStatusTitle == "休眠冻结", "sleep hold reports sleep freeze")
+
+        var presetSnap = base
+        presetSnap.catalog?.nodes.append(ConfigNode(id: "f2", name: "Front2", kind: "ss", provider: "local", reason: "", eligible: true))
+        presetSnap.presets = [
+            RoutePreset(id: "p1", name: "方案一", frontID: "f", landingID: "l", chain: ["Front", "Exit"], expectedIP: "1.1.1.1", apps: ["/Applications/Business.app"], savedAt: 1),
+            RoutePreset(id: "p2", name: "方案二", frontID: "f2", landingID: "l", chain: ["Front2", "Exit"], expectedIP: "2.2.2.2", apps: ["/Applications/Business.app"], savedAt: 2),
+        ]
+        uiStore.receive(presetSnap)
+        let firstCycle = uiStore.cycleDraftPreset(1)
+        let secondCycle = uiStore.cycleDraftPreset(1)
+        check(firstCycle?.id == "p2" && secondCycle?.id == "p1", "draft preset cycling advances through presets instead of getting stuck on snapshot")
+        uiStore.navigateToSection(.routes)
+        check(uiStore.drawerRequest == .route, "navigateToSection routes opens route drawer directly")
+        let prevClose = uiStore.closeDrawerRequest
+        uiStore.navigateToSection(.protection)
+        check(uiStore.drawerRequest == nil && uiStore.closeDrawerRequest == prevClose + 1, "navigateToSection protection triggers closeDrawerRequest")
         // Stage 4 preflight JSON contract & Stage 5 native copy verification.
         let sampleJSON = Data("""
         {"ready":false,"items":[{"id":"xcode_clt","title":"Xcode 命令行工具","reason":"用于编译","passed":true,"detail":"已安装"},{"id":"santa_fda","title":"Santa 权限","reason":"用于拦截","passed":false,"detail":"未开启","actionKind":"open_settings","actionLabel":"打开系统设置","actionValue":"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles","showsToggleDiagram":true},{"id":"chrome","title":"Chrome","reason":"用于核验","passed":true}]}
@@ -258,6 +365,16 @@ actor TestSender {
         check(FirstUseTourStep.allCases.count == 6, "first-use tour has 6 steps")
         check(FirstUseTourStep.allCases.filter(\.allowsCutoutPassthrough) == [.routeGlobe, .armProtection], "only globe and final arm button allow underlying cutout passthrough")
         check(FirstUseTourStep.allCases.allSatisfy { !$0.title.contains("起飞") && !$0.title.contains("航程") && !$0.detail.contains("主控台") }, "tour copy stays faithful to RouteGuard native terminology")
+        // Self-contained bundled installer AppleScript quoting & error normalization.
+        check(LiveStore.shellSingleQuoted("/Applications/线路保护.app/a'b") == "'/Applications/线路保护.app/a'\\''b'", "shell single quoting escapes embedded apostrophes safely")
+        let installScript = LiveStore.bundledInstallAppleScript(
+            installerPath: "/Applications/线路保护.app/Contents/Resources/tools/install_bundled.py",
+            payloadPath: "/Applications/线路保护.app/Contents/Resources/payload/backend.tar",
+            uid: 501
+        )
+        check(installScript.contains("--user-uid 501") && installScript.contains("with administrator privileges"), "bundled installer AppleScript runs privileged python with explicit uid")
+        check(LiveStore.parseBackendInstallerError(status: 1, stderr: "execution error: User canceled. (-128)", stdout: "") == nil, "user canceling admin prompt produces no scary error")
+        check(LiveStore.parseBackendInstallerError(status: 1, stderr: "0:120: execution error: RuntimeError: Clash Verge 的 TUN 模式未开启 (1)", stdout: "") == "Clash Verge 的 TUN 模式未开启", "installer error parser strips AppleScript wrapper and returns clean Chinese cause")
         // A quick request leaves other controls still; a slow one dims them after 0.3 s, and only one runs at a time.
         let slow = LiveStore(autoRefresh: false, send: { _, _ in try await Task.sleep(nanoseconds: 600_000_000); return base })
         slow.receive(base)

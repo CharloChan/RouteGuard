@@ -12,6 +12,8 @@ _SENSITIVE_KEYS = frozenset(
         'passwd',
         'pwd',
         'secret',
+        'controllersecret',
+        'controller_secret',
         'token',
         'access_token',
         'refresh_token',
@@ -71,9 +73,10 @@ def redact_data(obj):
         cleaned = {}
         for k, v in obj.items():
             key_str = str(k)
+            clean_key = redact_text(k) if isinstance(k, str) else k
             if key_str.lower() in _SENSITIVE_KEYS:
-                cleaned[k] = '[redacted]'
+                cleaned[clean_key] = '[redacted]'
             else:
-                cleaned[k] = redact_data(v)
+                cleaned[clean_key] = redact_data(v)
         return cleaned
     return obj

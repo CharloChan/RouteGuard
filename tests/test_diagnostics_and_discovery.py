@@ -65,7 +65,11 @@ class Generate204DiagnosticTests(unittest.TestCase):
 class DiagnosticsRedactionTests(unittest.TestCase):
     def test_redact_text_and_data_removes_secrets_tokens_emails_ansi_and_usernames(self):
         raw = {
-            'status': {'phase': 'GUARDED', 'expectedIP': '24.249.30.21'},
+            'status': {
+                'phase': 'GUARDED',
+                'expectedIP': '24.249.30.21',
+                'learnedDomains': {'/Users/alice/Applications/Custom.app': ['auth.example.com']},
+            },
             'password': 'super-secret-value',
             'nested': [
                 '\x1b[31mError at /Users/alice/.local/bin/codex\x1b[0m',
@@ -79,6 +83,8 @@ class DiagnosticsRedactionTests(unittest.TestCase):
         self.assertEqual(cleaned['password'], '[redacted]')
         self.assertEqual(cleaned['count'], 24)
         self.assertEqual(cleaned['status']['phase'], 'GUARDED')
+        self.assertIn('~/Applications/Custom.app', cleaned['status']['learnedDomains'])
+        self.assertNotIn('/Users/alice/Applications/Custom.app', cleaned['status']['learnedDomains'])
         joined = json.dumps(cleaned, ensure_ascii=False)
         for forbidden in ('super-secret-value', '/Users/alice', 'abc123XYZ', 'sk-proj1234567890', 'alice@example.com', 'MIIEvQIBADAN', '\x1b['):
             self.assertNotIn(forbidden, joined)

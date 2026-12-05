@@ -66,4 +66,39 @@ class ConfigurationTests(unittest.TestCase):
             g.configuration_action('configuration-commit',{'action':'configuration-commit','token':'token','expectedIP':'1.1.1.1'})
             self.assertEqual(write.call_count,1);self.assertEqual(write.call_args[0][0].name,'configuration.json')
         g.arm.assert_not_called();self.assertEqual(g.state['phase'],'PAUSED');self.assertIsNone(g.candidate)
+    def test_overlay_enables_store_fake_ip_and_preserves_profile_settings(self):
+        m={'gatewayPort':50002,'apps':[]}
+        for original,expected_profile in [
+            ({'proxies':[],'rules':['MATCH,DIRECT']},{'store-fake-ip':True}),
+            ({'proxies':[],'rules':['MATCH,DIRECT'],'profile':None},{'store-fake-ip':True}),
+            ({'proxies':[],'rules':['MATCH,DIRECT'],'profile':{'store-selected':True}},{'store-selected':True,'store-fake-ip':True}),
+        ]:
+            overlay=c.overlay_from(original,m)
+            self.assertEqual(overlay['profile'],expected_profile)
+            self.assertEqual(overlay['dns']['enhanced-mode'],'fake-ip')
+            self.assertIs(overlay['dns']['ipv6'],False)
+    def test_network_watcher_closes_pipes_and_reaps_child_on_stop_and_start_failure(self):
+        import subprocess
+        from network_watch import NetworkWatcher
+        # Failed start: closes stdin/stdout, kills, and waits to avoid zombie/FD leaks.
+        bad_proc=Mock()
+        bad_proc.stdin.write.side_effect=OSError('broken pipe')
+        watcher=NetworkWatcher('en0')
+        with patch('network_watch.subprocess.Popen',return_value=bad_proc):
+            self.assertFalse(watcher.start())
+        bad_proc.stdin.close.assert_called_once()
+        bad_proc.stdout.close.assert_called_once()
+        bad_proc.kill.assert_called_once()
+        bad_proc.wait.assert_called_once_with(timeout=1.5)
+        # Stop fallback when terminate times out: kills, reaps with wait(), and closes stdout.
+        hung_proc=Mock()
+        hung_proc.stdout.closed=False
+        hung_proc.wait.side_effect=[subprocess.TimeoutExpired('scutil',1.5),0]
+        watcher._proc=hung_proc
+        watcher.stop()
+        hung_proc.stdin.close.assert_called_once()
+        hung_proc.terminate.assert_called_once()
+        hung_proc.kill.assert_called_once()
+        self.assertEqual(hung_proc.wait.call_count,2)
+        hung_proc.stdout.close.assert_called_once()
 if __name__=='__main__':unittest.main()

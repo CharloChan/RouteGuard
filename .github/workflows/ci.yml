@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          uname -m
+          sw_vers
+          swiftc --version
+          /usr/bin/python3 --version
+
+      - name: Build app, package DMG, and run Swift + Python tests
+        run: /usr/bin/python3 scripts/build.py --dmg --test
+
+      - name: Verify deployment target and DMG artifact
+        run: |
+          set -euo pipefail
+          ls -lh dist/*.dmg
+          otool -l "dist/线路保护.app/Contents/MacOS/RouteGuard" | grep -A 3 "LC_BUILD_VERSION" | grep "minos 14.0"
+          otool -l dist/SleepFence | grep -A 3 "LC_BUILD_VERSION" | grep "minos 14.0"
+          otool -l dist/GuardExecCanary | grep -A 3 "LC_BUILD_VERSION" | grep "minos 14.0"
+          codesign --verify --deep --strict "dist/线路保护.app"
+          test ! -e "dist/线路保护.app/Contents/Resources/tools/source-root"
+          test -f "dist/线路保护.app/Contents/Resources/payload/backend.tar"

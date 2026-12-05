@@ -13,15 +13,31 @@ def key(rule):return (rule['rule_type'],rule['identifier'])
 from protected_apps import inventory, inventory_stat_signature, sha256_file
 
 FULL_INVENTORY_INTERVAL = 600.0
+# Periodic full santactl fileinfo re-verification while locked (stat changes trigger immediate re-check).
+EFFECTIVE_RULES_INTERVAL = 60.0
 # santactl fileinfo hashes every binary it is given; a few at a time keeps one call well inside its timeout
 # even for apps with dozens of helpers.
 FILEINFO_BATCH = 6
+
+
+class LaunchGateInventoryDrift(RuntimeError):
+    """Protected binaries on disk changed (e.g. Sparkle on-quit update) since rules were prepared."""
+
 
 class LaunchGate:
     def __init__(self,m):
         self.m=m;self.proofAt=None;self.lastEvidence=None;self.heartbeat=None;self.journal=BASE/'owned-santa-rules.json';self.catalog=BASE/'protected-executables.json'
         self._inventory_stat=None;self._last_full_inventory=0.0
+        self._verified_stat=None;self._last_effective_check=0.0
     def cli(self,*args):return cmd([str(CTL),*args],timeout=8).stdout
+    def inventory_drifted(self):
+        """Fast stat-only check for whether protected binaries changed on disk since prepare()."""
+        if not self.catalog.exists():return False
+        try:old=json.loads(self.catalog.read_text())
+        except (OSError,ValueError):return True
+        if self._inventory_stat is None:return False
+        current=inventory_stat_signature(self.m,old)
+        return current is None or current!=self._inventory_stat
     def available(self):
         if not CTL.is_file():raise RuntimeError('Santa 尚未安装')
         lines=cmd(['/usr/bin/systemextensionsctl','list'],timeout=4).stdout.splitlines()
@@ -52,27 +68,33 @@ class LaunchGate:
         if not canary.exists():raise RuntimeError('execution denial canary missing')
         rules=[{'rule_type':'BINARY','identifier':hashlib.sha256(canary.read_bytes()).hexdigest(),'policy':'SILENT_BLOCKLIST','custom_msg':'线路保护：执行拦截自检'}]
         # BINARY also covers the inspected bytes; SIGNINGID continues to deny the selected app identity across updates.
+        # SILENT_BLOCKLIST enforces identical kernel AUTH_EXEC denial and santa.log decision=DENY audit events
+        # without interrupting the user with repetitive Santa alert dialogs during automatic teardown/lock.
         for item in items:
             if item.get('scopedSigningID',False):
-                rules.append({'rule_type':'SIGNINGID','identifier':item['signingID'],'policy':'BLOCKLIST'})
-            rules.append({'rule_type':'BINARY','identifier':item['sha256'],'policy':'BLOCKLIST'})
+                rules.append({'rule_type':'SIGNINGID','identifier':item['signingID'],'policy':'SILENT_BLOCKLIST'})
+            rules.append({'rule_type':'BINARY','identifier':item['sha256'],'policy':'SILENT_BLOCKLIST'})
         rules=list({key(r):r for r in rules}.values())
         # A changed application version requires a paused re-preparation, never automatic acceptance.
-        old=self.owned();all_rules=list({key(r):r for r in old+rules}.values())
+        old=[{**r,'policy':'SILENT_BLOCKLIST'} if r.get('policy')=='BLOCKLIST' else r for r in self.owned()]
+        all_rules=list({key(r):r for r in old+rules}.values())
         atomic(self.journal,all_rules);self.block()
     def block(self):
         self.available();self.check_foreign()
         if not self.owned():raise RuntimeError('launch rules not prepared')
+        self._verified_stat=None
         payload=BASE/'santa-import.json';atomic(payload,{'rules':self.owned()})
-        self.cli('rule','--import',str(payload));self.cli('flushcache');self.verify(True)
+        self.cli('rule','--import',str(payload));self.cli('flushcache');self.verify(True,force_fileinfo=True)
     def allow_apps(self):
         # Verify while the application is still blocked; never wait for evidence after allowing it.
         self.verify(True)
+        self._verified_stat=None
         # Retain the canary block so an active AUTH_EXEC denial can be tested continuously.
         payload=BASE/'santa-import.json';atomic(payload,{'rules':[{**r,'policy':'REMOVE'} for r in self.owned()[1:]]})
         self.cli('rule','--import',str(payload))
         self.cli('flushcache');self.verify(False,proof=False)
     def release(self):
+        self._verified_stat=None
         if not self.owned():return
         self.available();self.check_foreign()
         payload=BASE/'santa-import.json';atomic(payload,{'rules':[{**r,'policy':'REMOVE'} for r in self.owned()]})
@@ -147,16 +169,66 @@ class LaunchGate:
             if self.heartbeat:self.heartbeat()
             time.sleep(.1)
         return None
-    def verify(self,blocked,proof=True):
+    def _diagnose_block_failure(self,items,values):
+        paths=[x['path'] for x in items]
+        missing=[p for p in paths if not Path(p).is_file()]
+        if missing:
+            raise LaunchGateInventoryDrift(f'Application effective execution decision is not BLOCK: 文件已变更或不存在（{Path(missing[0]).name} 等 {len(missing)} 项）')
+        changed=[]
+        for item in items:
+            try:
+                if sha256_file(Path(item['path']))!=item.get('sha256'):
+                    changed.append(item['path'])
+                    break
+            except OSError:
+                changed.append(item['path'])
+                break
+        if changed:
+            raise LaunchGateInventoryDrift(f'Application effective execution decision is not BLOCK: 应用文件已更新（{Path(changed[0]).name}）')
+        if len(values)!=len(paths):
+            raise RuntimeError(f'Application effective execution decision is not BLOCK: santactl 返回数量不符（{len(values)}/{len(paths)}）')
+        bad_rules=sorted({str(x.get('Rule','None')) for x in values if not x.get('Rule','').startswith('Blocked')})
+        raise RuntimeError(f'Application effective execution decision is not BLOCK: {", ".join(bad_rules[:3])}')
+    def verify(self,blocked,proof=True,force_fileinfo=False):
         self.available();self.check_foreign()
         wanted={key(r) for r in (self.owned() if blocked else self.owned()[:1])}
         actual=self.exported();policies={key(r):r['policy'] for r in self.owned()}
         if {key(r) for r in actual}!=wanted or any(r['policy']!=policies.get(key(r)) for r in actual):raise RuntimeError('launch gate rules differ')
         if proof and (self.proofAt is None or time.monotonic()-self.proofAt>15):self.denial_test()
         if blocked:
-            paths=[x['path'] for x in json.loads(self.catalog.read_text())]
-            values=self.effective_rules(paths)
-            if len(values)!=len(paths) or any(not x.get('Rule','').startswith('Blocked') for x in values):raise RuntimeError('Application effective execution decision is not BLOCK')
+            items=json.loads(self.catalog.read_text())
+            paths=[x['path'] for x in items]
+            current_stat=inventory_stat_signature(self.m,items)
+            if current_stat is None or (self._inventory_stat is not None and current_stat!=self._inventory_stat):
+                self._verified_stat=None
+                missing=[p for p in paths if not Path(p).is_file()]
+                if missing:
+                    raise LaunchGateInventoryDrift(f'Application effective execution decision is not BLOCK: 文件已变更或不存在（{Path(missing[0]).name} 等 {len(missing)} 项）')
+                if current_stat is not None:
+                    try:
+                        same_inventory=inventory(self.m)==items
+                    except Exception as exc:
+                        raise LaunchGateInventoryDrift(f'Application effective execution decision is not BLOCK: {exc}') from exc
+                    if same_inventory:
+                        self._inventory_stat=current_stat
+                    else:
+                        raise LaunchGateInventoryDrift('Application effective execution decision is not BLOCK: 应用目录或组件在锁定期间发生变化')
+                else:
+                    raise LaunchGateInventoryDrift('Application effective execution decision is not BLOCK: 应用目录或组件在锁定期间发生变化')
+            now=time.monotonic()
+            need_fileinfo=(
+                force_fileinfo
+                or self._verified_stat is None
+                or current_stat!=self._verified_stat
+                or now-self._last_effective_check>=EFFECTIVE_RULES_INTERVAL
+            )
+            if need_fileinfo:
+                values=self.effective_rules(paths)
+                if len(values)!=len(paths) or any(not x.get('Rule','').startswith('Blocked') for x in values):
+                    self._verified_stat=None
+                    self._diagnose_block_failure(items,values)
+                self._verified_stat=current_stat
+                self._last_effective_check=now
         return True
     def effective_rules(self,paths):
         """Santa's effective rule for each path, asked in small batches. A batch that only timed out is

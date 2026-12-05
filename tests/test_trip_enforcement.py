@@ -308,5 +308,262 @@ class CompanionRefreshOnArmTests(unittest.TestCase):
                     configuration.refresh_bundle(bundle)
 
 
+class DescendantKillAndCompanionPrefixTests(unittest.TestCase):
+    def test_protected_descendants_finds_ppid_tree_and_responsible_daemons_while_excluding_system_and_infra(self):
+        procs = {
+            100: '/Applications/Agent.app/Contents/MacOS/Agent',
+            101: '/opt/homebrew/bin/node',  # direct MCP child
+            102: '/usr/local/bin/uvx',  # grandchild of MCP child
+            103: '/Users/tester/.local/bin/worker',  # double-forked ppid=1, responsible=100
+            104: '/System/Library/Frameworks/WebKit.framework/XPCServices/Networking',  # /System/ excluded
+            105: '/Applications/Clash Party.app/Contents/MacOS/Clash Party',  # Mihomo-family proxy excluded
+            106: '/Users/tester/Applications/线路保护.app/Contents/MacOS/RouteGuard',  # RouteGuard GUI excluded
+            107: '/Applications/Clash Verge.app/Contents/MacOS/clash-verge',  # Clash excluded
+            108: '/usr/local/bin/root-helper',  # uid=0 excluded
+            109: '/Applications/Safari.app/Contents/MacOS/Safari',  # unrelated app
+        }
+        meta = {
+            100: (1, 501),
+            101: (100, 501),
+            102: (101, 501),
+            103: (1, 501),
+            104: (100, 501),
+            105: (100, 501),
+            106: (100, 501),
+            107: (100, 501),
+            108: (100, 0),
+            109: (1, 501),
+        }
+        resp_map = {103: 100, 109: 109}
+        with patch('guardlib._responsible_pid', side_effect=lambda p: resp_map.get(p, -1)):
+            found = guardlib.protected_descendants({100}, procs=procs, m={'uid': 501}, meta=meta)
+        self.assertEqual(found, {101: procs[101], 102: procs[102], 103: procs[103]})
+
+    def test_stop_protected_apps_tracks_orphaned_descendant_past_parent_exit_until_sigkill(self):
+        import signal
+
+        manifest = {
+            'uid': 501,
+            'apps': [{'path': '/Applications/Agent.app', 'executable': '/Applications/Agent.app/Contents/MacOS/Agent'}],
+        }
+        live = {
+            200: '/Applications/Agent.app/Contents/MacOS/Agent',
+            201: '/opt/homebrew/bin/node',
+            999: '/Applications/WeChat.app/Contents/MacOS/WeChat',
+        }
+        meta = {200: (1, 501), 201: (200, 501), 999: (1, 501)}
+        signals_sent = []
+        clock = [100.0]
+
+        def fake_continuous():
+            return clock[0]
+
+        def fake_sleep(dt):
+            clock[0] += 0.5
+
+        def fake_kill(pid, sig):
+            signals_sent.append((pid, sig))
+            if pid == 200 and sig == signal.SIGTERM:
+                # Parent exits on SIGTERM; child 201 ignores SIGTERM and gets reparented to PID 1.
+                live.pop(200, None)
+                meta[201] = (1, 501)
+            elif pid == 201 and sig == signal.SIGKILL:
+                live.pop(201, None)
+
+        with patch('guardlib.processes', side_effect=lambda: dict(live)), patch(
+            'guardlib._process_tree_meta', side_effect=lambda: dict(meta)
+        ), patch('guardlib._responsible_pid', return_value=-1), patch(
+            'guardlib._process_ttys', return_value=set()
+        ), patch('guardlib.continuous', side_effect=fake_continuous), patch(
+            'guardlib.time.sleep', side_effect=fake_sleep
+        ), patch('guardlib.os.kill', side_effect=fake_kill):
+            res = guardlib.stop_protected_apps(manifest)
+
+        self.assertTrue(res['stableZero'])
+        self.assertEqual(res['remaining'], [])
+        self.assertEqual(res['signalled'], [200, 201])
+        self.assertEqual(res['descendantsSignalled'], [201])
+        # Parent received SIGTERM first, orphan received SIGTERM then SIGKILL after grace window; WeChat untouched.
+        self.assertIn((200, signal.SIGTERM), signals_sent)
+        self.assertIn((201, signal.SIGTERM), signals_sent)
+        self.assertIn((201, signal.SIGKILL), signals_sent)
+        self.assertFalse(any(pid == 999 for pid, _ in signals_sent))
+
+    def test_discovers_same_team_private_node_runtime_and_generalizes_versioned_companion_prefixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            # 1. Private vendor-signed `node` inside Codex runtime-generations (must be discovered, BINARY-only)
+            codex_node = home / 'Library/Application Support/Codex/artifact-sessions/runtime-generations/generation-NgPjG1/runtime/bin/node'
+            codex_node.parent.mkdir(parents=True)
+            codex_node.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 32)
+            codex_node.chmod(0o755)
+
+            # 2. Versioned Claude embedded app inside Library/Application Support/Claude/claude-code/<ver>/<hash>/claude.app
+            claude_bin = home / 'Library/Application Support/Claude/claude-code/2.1.334/0a42002829ef/claude.app/Contents/MacOS/claude'
+            claude_bin.parent.mkdir(parents=True)
+            claude_bin.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 32)
+            claude_bin.chmod(0o755)
+
+            # 3. Third-party unsigned `node` inside Codex data root (must NOT be swept in)
+            foreign_node = home / 'Library/Application Support/Codex/other/node'
+            foreign_node.parent.mkdir(parents=True)
+            foreign_node.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 32)
+            foreign_node.chmod(0o755)
+
+            def fake_ident(path):
+                p = str(path)
+                if 'generation-NgPjG1' in p:
+                    return ('2DC432GLL2', 'node')
+                if 'claude-code' in p:
+                    return ('Q6L2SF6YDW', 'com.anthropic.claude-code')
+                return ('OTHERTEAM1', 'node')
+
+            with patch('protected_apps._is_macho_executable', return_value=True), patch(
+                'protected_apps._cached_codesign_identity', side_effect=fake_ident
+            ):
+                codex_bins, codex_prefs = protected_apps._discover_companion_binaries(
+                    'ChatGPT', 'com.openai.codex', '2DC432GLL2', '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT', home
+                )
+                claude_bins, claude_prefs = protected_apps._discover_companion_binaries(
+                    'Claude', 'com.anthropic.claudefordesktop', 'Q6L2SF6YDW', '/Applications/Claude.app/Contents/MacOS/Claude', home
+                )
+
+            self.assertEqual([b['path'] for b in codex_bins], [codex_node])
+            self.assertEqual(
+                codex_prefs,
+                [str(home / 'Library/Application Support/Codex/artifact-sessions/runtime-generations') + '/'],
+            )
+            self.assertEqual([b['path'] for b in claude_bins], [claude_bin])
+            self.assertEqual(claude_prefs, [str(home / 'Library/Application Support/Claude/claude-code') + '/'])
+
+            # Inventory marks private vendor `node` with scopedSigningID=False (SHA-256 BINARY lock only).
+            inv_items = []
+            with patch('protected_apps._is_macho_executable', return_value=True), patch(
+                'protected_apps._cached_codesign_identity', side_effect=fake_ident
+            ), patch('protected_apps.cmd', return_value=Mock(stdout='', stderr='', returncode=0)):
+                protected_apps._append_companion_inventory(
+                    {
+                        'name': 'ChatGPT',
+                        'bundleID': 'com.openai.codex',
+                        'teamID': '2DC432GLL2',
+                        'executable': '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT',
+                        'path': '/Applications/ChatGPT.app',
+                        'kind': 'app',
+                    },
+                    {'home': str(home)},
+                    inv_items,
+                    set(),
+                )
+            self.assertEqual(len(inv_items), 1)
+            self.assertFalse(inv_items[0]['scopedSigningID'])
+            self.assertEqual(inv_items[0]['signingID'], '2DC432GLL2:node')
+
+            # unmatched_companion_process catches same-TeamID private node, rejects foreign-TeamID node.
+            m = {
+                'home': str(home),
+                'apps': [{'name': 'ChatGPT', 'bundleID': 'com.openai.codex', 'teamID': '2DC432GLL2', 'path': '/Applications/ChatGPT.app'}],
+            }
+            with patch('protected_apps._cached_codesign_identity', side_effect=fake_ident):
+                self.assertTrue(protected_apps.unmatched_companion_process(str(codex_node), m))
+                self.assertFalse(protected_apps.unmatched_companion_process(str(foreign_node), m))
+
+    def test_cli_match_prefix_generalizes_hash_versions_without_touching_frameworks(self):
+        t3_ag = Path('/Users/u/.t3/tools/antigravity-acp/darwin-arm64/versions/cb909cb8f3d72d2681b7f024fb7d95b58ef7fdffbca8f762bb839685b3f17ad5/antigravity')
+        self.assertEqual(
+            protected_apps._cli_match_prefix(t3_ag),
+            '/Users/u/.t3/tools/antigravity-acp/darwin-arm64/versions/',
+        )
+        claude_ver = Path('/Users/u/.local/share/claude/versions/2.1.332')
+        self.assertEqual(
+            protected_apps._cli_match_prefix(claude_ver),
+            '/Users/u/.local/share/claude/versions/',
+        )
+        fw_bin = Path('/Applications/Foo.app/Contents/Frameworks/Bar.framework/Versions/A/Bar')
+        self.assertEqual(protected_apps._cli_match_prefix(fw_bin), '')
+
+    def test_self_signed_app_supported_with_binary_hash_only_while_routeguard_and_broken_sigs_rejected(self):
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            apps_dir = root / 'Applications'
+            apps_dir.mkdir(parents=True)
+
+            def make_app(name, bid, exec_name='MainBin', macho=True):
+                bundle = apps_dir / f'{name}.app'
+                (bundle / 'Contents/MacOS').mkdir(parents=True)
+                (bundle / 'Contents/Info.plist').write_bytes(
+                    plistlib.dumps({'CFBundleIdentifier': bid, 'CFBundleExecutable': exec_name, 'CFBundleName': name})
+                )
+                main = bundle / 'Contents/MacOS' / exec_name
+                main.write_bytes((b'\xcf\xfa\xed\xfe' + b'\x00' * 32) if macho else b'#!/bin/sh\necho hi\n')
+                main.chmod(0o755)
+                return bundle, main
+
+            t3_bundle, t3_main = make_app('SelfSigned', 'com.example.selfsigned', 'SelfSigned')
+            helper = t3_bundle / 'Contents/Resources/rg'
+            helper.parent.mkdir(parents=True)
+            helper.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x01' * 32)
+            helper.chmod(0o755)
+
+            rg_bundle, _ = make_app('RouteGuard', 'local.routeguard.app', 'RouteGuard')
+            script_bundle, _ = make_app('ScriptApp', 'com.example.script', 'run.sh', macho=False)
+
+            m = {'user': 'tester', 'home': str(root)}
+            orig_path = protected_apps.Path
+
+            # Allow temp root/Applications by pointing /Users/tester/Applications to root/Applications
+            def fake_cmd(args, **kwargs):
+                if args[:3] == ['/usr/bin/codesign', '-dv', '--verbose=4']:
+                    target = args[3]
+                    if target.endswith('/rg'):
+                        return Mock(stderr='Identifier=rg\nTeamIdentifier=UPSTREAM99\nFormat=Mach-O thin\n', stdout='', returncode=0)
+                    return Mock(stderr='Identifier=com.example.selfsigned\nTeamIdentifier=not set\nSignature=adhoc\n', stdout='', returncode=0)
+                if args[:3] == ['/usr/bin/codesign', '--verify', '--ignore-resources']:
+                    return Mock(stderr='', stdout='', returncode=0)
+                if args[:3] == ['/usr/bin/codesign', '-d', '--entitlements']:
+                    return Mock(stderr='', stdout='', returncode=0)
+                return Mock(stderr='', stdout='', returncode=0)
+
+            # Put apps under root/tester/Applications to match Path('/Users') / m['user'] / 'Applications'.
+            user_apps = root / 'tester/Applications'
+            user_apps.parent.mkdir(parents=True)
+            apps_dir.rename(user_apps)
+            t3_bundle = user_apps / 'SelfSigned.app'
+            rg_bundle = user_apps / 'RouteGuard.app'
+            script_bundle = user_apps / 'ScriptApp.app'
+
+            with patch('protected_apps._is_macho_executable', side_effect=lambda p: p.read_bytes().startswith(b'\xcf\xfa\xed\xfe')), patch(
+                'protected_apps.cmd', side_effect=fake_cmd
+            ), patch('protected_apps.Path', side_effect=lambda *a: root if a == ('/Users',) else orig_path(*a)):
+                # 1. Self-signed app is eligible with teamID='' and pure SHA-256 inventory (scopedSigningID=False).
+                info = protected_apps.inspect_app(str(t3_bundle), m)
+                self.assertEqual(info['teamID'], '')
+                self.assertEqual(info['bundleID'], 'com.example.selfsigned')
+                items = protected_apps.inventory({**m, 'apps': [info]})
+                self.assertEqual(len(items), 2)
+                self.assertTrue(all(x['signingID'] == '' and x['scopedSigningID'] is False and len(x['sha256']) == 64 for x in items))
+
+                # 2. RouteGuard itself (local.routeguard.app) is strictly forbidden even though self-signed.
+                with self.assertRaisesRegex(ValueError, '系统、代理和保护组件不能加入退出名单'):
+                    protected_apps.inspect_app(str(rg_bundle), m)
+
+                # 3. Non-Mach-O shell wrapper .app is rejected.
+                with self.assertRaisesRegex(ValueError, '仅支持原生 Mach-O 独立应用'):
+                    protected_apps.inspect_app(str(script_bundle), m)
+
+            # 4. Self-signed app with tampered/broken signature fails codesign --verify and is rejected.
+            def broken_verify(args, **kwargs):
+                if args[:3] == ['/usr/bin/codesign', '--verify', '--ignore-resources']:
+                    return Mock(stderr='invalid signature', stdout='', returncode=1)
+                return fake_cmd(args, **kwargs)
+
+            with patch('protected_apps._is_macho_executable', return_value=True), patch(
+                'protected_apps.cmd', side_effect=broken_verify
+            ), patch('protected_apps.Path', side_effect=lambda *a: root if a == ('/Users',) else orig_path(*a)):
+                with self.assertRaisesRegex(ValueError, '签名校验失败'):
+                    protected_apps.inspect_app(str(t3_bundle), m)
+
+
 if __name__ == '__main__':
     unittest.main()

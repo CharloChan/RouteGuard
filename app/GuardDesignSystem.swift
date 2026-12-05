@@ -390,6 +390,14 @@ enum FlightDeckTheme: String, CaseIterable, Identifiable {
         case .transpacific: return Color(red: 0.035, green: 0.059, blue: 0.110)
         }
     }
+    /// Theme-harmonized interior surface for secondary drawer cards (eliminates cold-gray clash on warm/marine themes).
+    var cardInner: Color {
+        switch self {
+        case .airbus: return Color(red: 0.067, green: 0.076, blue: 0.102)
+        case .firstclass: return Color(red: 0.082, green: 0.074, blue: 0.062)
+        case .transpacific: return Color(red: 0.047, green: 0.075, blue: 0.138)
+        }
+    }
     var accent: Color {
         switch self {
         case .airbus: return Color(red: 0.118, green: 0.878, blue: 0.667)
@@ -416,7 +424,7 @@ enum FlightDeckTheme: String, CaseIterable, Identifiable {
         switch self {
         case .airbus: return [Color(red: 0.97, green: 0.98, blue: 1.0), Color(red: 0.90, green: 0.93, blue: 0.97)]
         case .firstclass: return [Color(red: 0.933, green: 0.824, blue: 0.635), Color(red: 0.784, green: 0.616, blue: 0.369)]
-        case .transpacific: return [Color(red: 0.231, green: 0.510, blue: 0.965), Color(red: 0.145, green: 0.388, blue: 0.922)]
+        case .transpacific: return [Color(red: 0.118, green: 0.412, blue: 0.820), Color(red: 0.086, green: 0.310, blue: 0.725)]
         }
     }
     var ctaText: Color {
@@ -815,7 +823,7 @@ enum GuardGeoEngine {
             return letters.count >= 2 ? letters : nil
         }
         if let best = meaningful.first(where: { $0 != countryUpper && $0 != "USA" }) ?? meaningful.first {
-            return String(best.prefix(5))
+            return best.count <= 7 ? best : String(best.prefix(6))
         }
         return fallback
     }
@@ -1274,14 +1282,17 @@ struct OverlappingAppStack: View {
     let apps: [ProtectedApplication]
     let guarded: Bool
     var chipSize: CGFloat = 25
+    var maxVisible: Int = 5
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
     @GuardViewState private var groupHovered = false
     @GuardViewState private var hoveredID: String? = nil
 
     var body: some View {
+        let shown = Array(apps.prefix(maxVisible))
+        let overflow = max(0, apps.count - shown.count)
         HStack(spacing: groupHovered && motion ? 3.5 : -6.5) {
-            ForEach(Array(apps.prefix(5).enumerated()), id: \.element.id) { idx, app in
+            ForEach(Array(shown.enumerated()), id: \.element.id) { idx, app in
                 let isFocus = hoveredID == app.id
                 AppGlyph(path: app.path, size: chipSize, isCLI: app.isCLI, name: app.name)
                     .padding(1.5)
@@ -1300,6 +1311,18 @@ struct OverlappingAppStack: View {
                             hoveredID = inside ? app.id : (hoveredID == app.id ? nil : hoveredID)
                         }
                     }
+            }
+            if overflow > 0 {
+                Text("+\(overflow)")
+                    .font(.system(size: max(9.5, chipSize * 0.44), weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .frame(width: chipSize + 3, height: chipSize + 3)
+                    .background(theme.passTop, in: RoundedRectangle(cornerRadius: chipSize * 0.30, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: chipSize * 0.30, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7)
+                    )
+                    .zIndex(1)
             }
         }
         .animation(motion ? GuardTokens.snappy : nil, value: groupHovered)
@@ -1531,13 +1554,23 @@ struct FamilyDrawerOverlay<Content: View>: View {
 /// Soft top-edge dissolve mask + native Force Touch scroll detents & rubber-band edge bumps for ScrollViews.
 extension View {
     func scrollTopFade(_ height: CGFloat = 12) -> some View {
+        scrollVerticalFade(top: height, bottom: 0)
+    }
+
+    func scrollVerticalFade(top: CGFloat = 8, bottom: CGFloat = 16) -> some View {
         self
             .scrollTactileFeedback(.vertical)
             .mask(
                 VStack(spacing: 0) {
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: height)
+                    if top > 0 {
+                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                            .frame(height: top)
+                    }
                     Color.black
+                    if bottom > 0 {
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: bottom)
+                    }
                 }
             )
     }
@@ -1840,6 +1873,7 @@ struct MonolithCard<Content: View>: View {
     var tint: Color = .teal
     let content: Content
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.flightDeckTheme) private var theme
 
     init(beamActive: Bool = false, tint: Color = .teal, @ViewBuilder content: () -> Content) {
         self.beamActive = beamActive
@@ -1851,7 +1885,7 @@ struct MonolithCard<Content: View>: View {
         let outerShape = RoundedRectangle(cornerRadius: GuardTokens.cardRadius, style: .continuous)
         let innerShape = RoundedRectangle(cornerRadius: GuardTokens.innerRadius, style: .continuous)
         let innerFill: Color = scheme == .dark
-            ? GuardTokens.obsidianInner.opacity(0.88)
+            ? theme.cardInner.opacity(0.92)
             : Color.white.opacity(0.90)
 
         content
@@ -1981,7 +2015,7 @@ struct GuardCard<Content: View>: View {
             ? Color.white.opacity(isHovered ? 0.05 : 0.03)
             : Color.black.opacity(isHovered ? 0.035 : 0.022)
         let innerFill: Color = scheme == .dark
-            ? GuardTokens.obsidianInner.opacity(isHovered ? 0.92 : 0.84)
+            ? theme.cardInner.opacity(isHovered ? 0.96 : 0.88)
             : Color.white.opacity(isHovered ? 0.92 : 0.84)
 
         content
@@ -2059,6 +2093,7 @@ struct FluidChoicePill<Value: Hashable>: View {
     @Namespace private var choiceNS
     @Environment(\.guardMotion) private var motion
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.flightDeckTheme) private var theme
     /// Shown at once on tap while a backend-stored value is being saved; cleared when the stored value
     /// arrives, or after a few seconds so a rejected change visibly glides back.
     @GuardViewState private var pending: Value? = nil
@@ -2098,8 +2133,8 @@ struct FluidChoicePill<Value: Hashable>: View {
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(scheme == .dark ? Color.white.opacity(0.15) : Color.white)
-                                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75))
+                                .fill(scheme == .dark ? theme.accent.opacity(0.18) : Color.white)
+                                .overlay(Capsule().strokeBorder(scheme == .dark ? theme.accent.opacity(0.42) : Color.primary.opacity(0.09), lineWidth: 0.75))
                                 .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.08), radius: 2, y: 1)
                                 .matchedGeometryEffect(id: "activeFluidChoice", in: choiceNS)
                                 .scaleEffect(pressed == option.value ? 0.94 : 1, anchor: .center)
@@ -2198,6 +2233,7 @@ struct TealToggleSwitch: View {
             .onEnded { _ in pressing = false })
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
+        .accessibilityValue(isOn ? "已开启" : "已关闭")
     }
 }
 
@@ -2238,12 +2274,14 @@ struct DynamicIslandPill: View {
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.68))
-                        .frame(width: 17, height: 17)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .frame(width: 22, height: 22)
                         .background(Color.white.opacity(0.10), in: Circle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
                 .help("关闭提示")
             }
         }
@@ -2416,39 +2454,52 @@ struct AppGlyph: View {
     var isCLI: Bool = false
     var name: String? = nil
 
-    private var cliStyle: (code: String, top: Color, bottom: Color, text: Color) {
+    private var cliStyle: (code: String, accent: Color, text: Color) {
         let base = (name ?? URL(fileURLWithPath: path).lastPathComponent).lowercased()
         if base.contains("claude") {
-            return ("CL", Color(red: 0.66, green: 0.30, blue: 0.16), Color(red: 0.34, green: 0.13, blue: 0.06), Color(red: 1.0, green: 0.86, blue: 0.78))
+            return ("CL", Color(red: 0.86, green: 0.47, blue: 0.30), Color(red: 0.99, green: 0.87, blue: 0.79))
         }
         if base.contains("codex") {
-            return ("CX", Color(red: 0.10, green: 0.50, blue: 0.43), Color(red: 0.04, green: 0.23, blue: 0.20), Color(red: 0.75, green: 0.98, blue: 0.93))
+            return ("CX", Color(red: 0.22, green: 0.78, blue: 0.66), Color(red: 0.78, green: 0.98, blue: 0.93))
         }
         if base.contains("gemini") {
-            return ("GM", Color(red: 0.18, green: 0.38, blue: 0.78), Color(red: 0.08, green: 0.18, blue: 0.42), Color(red: 0.84, green: 0.92, blue: 1.0))
+            return ("GM", Color(red: 0.36, green: 0.60, blue: 0.98), Color(red: 0.86, green: 0.93, blue: 1.0))
         }
         if base.contains("cursor") {
-            return ("CR", Color(red: 0.22, green: 0.24, blue: 0.30), Color(red: 0.10, green: 0.11, blue: 0.15), .white.opacity(0.92))
+            return ("CR", Color(red: 0.56, green: 0.60, blue: 0.72), .white.opacity(0.92))
         }
         let cleaned = base.filter { $0.isLetter || $0.isNumber }
         let code = String(cleaned.prefix(2)).uppercased()
-        return (code.isEmpty ? "SH" : code, Color(red: 0.19, green: 0.23, blue: 0.32), Color(red: 0.09, green: 0.11, blue: 0.17), Color(white: 0.92))
+        return (code.isEmpty ? "SH" : code, Color(red: 0.45, green: 0.55, blue: 0.72), Color(white: 0.92))
     }
 
     var body: some View {
         if isCLI {
             let st = cliStyle
+            let shape = RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
             ZStack {
-                RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                    .fill(LinearGradient(colors: [st.top, st.bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+                shape.fill(
+                    LinearGradient(
+                        colors: [Color(red: 0.13, green: 0.15, blue: 0.19), Color(red: 0.08, green: 0.09, blue: 0.12)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                shape.fill(
+                    RadialGradient(
+                        colors: [st.accent.opacity(0.28), st.accent.opacity(0.05), .clear],
+                        center: .topLeading,
+                        startRadius: 1,
+                        endRadius: size * 0.95
+                    )
+                )
                 Text(st.code)
-                    .font(.system(size: size * 0.38, weight: .bold, design: .monospaced))
+                    .font(.system(size: size * 0.37, weight: .bold, design: .monospaced))
                     .foregroundStyle(st.text)
             }
             .frame(width: size, height: size)
             .overlay(
-                RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+                shape.strokeBorder(st.accent.opacity(0.42), lineWidth: 0.8)
             )
             .accessibilityHidden(true)
         } else {
@@ -2510,6 +2561,8 @@ struct SolariFlapCode: View {
                     .opacity(abs(angle) > 65 ? 0.18 : 1.0)
             }
         }
+        .lineLimit(1)
+        .minimumScaleFactor(0.72)
         .onAppear {
             displayed = Array(code)
             flipAngles = Array(repeating: 0, count: max(3, code.count))
@@ -2653,7 +2706,7 @@ struct InteractivePulseChart: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("近 \(totalCount) 条 · 悬停查看")
+                        Text("近 \(totalCount) 条")
                             .font(.system(size: 9.5, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(.tertiary)
@@ -2915,10 +2968,15 @@ struct AvionicsFMAStrip: View {
                             .scaleEffect(isPulsing && ledDim && motion ? 0.84 : 1.0)
                             .opacity(isPulsing && ledDim && motion ? 0.55 : 1.0)
                             .shadow(color: modeColor.opacity(0.85), radius: 4)
-                            .onAppear {
-                                guard motion else { return }
-                                withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-                                    ledDim = true
+                            .onChange(of: isPulsing && motion, initial: true) { _, shouldPulse in
+                                if shouldPulse {
+                                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
+                                        ledDim = true
+                                    }
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        ledDim = false
+                                    }
                                 }
                             }
                         Text(modeText)
@@ -3321,9 +3379,9 @@ struct FlightDeckRadarCanvas: View {
 
     /// Frames are drawn only while something changes; a steady globe is a still image.
     private var drawsFrames: Bool { dragging || (motion && (animating || isStarting)) }
-    /// The light layer also runs while the pointer is on the globe (callouts follow it, stars twinkle).
+    /// The light layer also runs while the pointer is on the globe (respects Reduce Motion).
     /// A cruise flight needs no frames here: Core Animation flies it (see FlightAnimationLayer).
-    private var lightLayerFrames: Bool { drawsFrames || hoveringGlobe }
+    private var lightLayerFrames: Bool { drawsFrames || (motion && hoveringGlobe) }
     /// While protection is on and this window is in front (app active), the plane keeps flying the route.
     /// In the background, with the window closed or with Reduce Motion, it is parked and nothing runs.
     private var cruiseActive: Bool { motion && isGuarded && controlActive != .inactive }
@@ -3380,7 +3438,7 @@ struct FlightDeckRadarCanvas: View {
     ]
 
     private var isGuarded: Bool { phase == "GUARDED" }
-    private var isEmergency: Bool { ["BLOCKED", "COOLDOWN", "ERROR", "UNAVAILABLE"].contains(phase) }
+    private var isEmergency: Bool { ["BLOCKED", "COOLDOWN", "ERROR", "UNAVAILABLE", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "RESTORING"].contains(phase) }
     private var isSleep: Bool { ["SLEEP_HOLD", "WAKE_CHECKING", "WAKE_BROWSER_CHECKING"].contains(phase) }
     private var isIsolationStage: Bool { ["BROWSER_CHECKING", "WAKE_BROWSER_CHECKING"].contains(phase) }
 
@@ -3539,9 +3597,12 @@ struct FlightDeckRadarCanvas: View {
             if motion { cam.l1 = 0; cam.l2 = 0 }
             wake()
         }
-        .onReceive(Timer.publish(every: 300, on: .main, in: .common).autoconnect()) { _ in
-            // The night side moves about 1.25° in 5 minutes: one redraw keeps it current without running frames.
-            wake(for: 0.2)
+        .task {
+            // The night side moves about 1.25° in 5 minutes: one redraw keeps it current without recreating timers on body eval.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 300_000_000_000)
+                if !Task.isCancelled { wake(for: 0.2) }
+            }
         }
         .onChange(of: pingTrigger) { _, _ in
             cam.pingStart = Date.timeIntervalSinceReferenceDate
@@ -3724,6 +3785,7 @@ struct FlightDeckRadarCanvas: View {
 
     private func activeColor() -> Color {
         if isEmergency { return theme.danger }
+        if phase == "ORDINARY_LOCKED" { return .orange }
         if isSleep { return Color(red: 0.49, green: 0.83, blue: 0.99) }
         return theme.accent
     }
@@ -4103,16 +4165,12 @@ struct FlightDeckRadarCanvas: View {
         }
         if let l1 = route.leg1, effL1 > 0.01 {
             let col = isEmergency ? theme.danger.opacity(0.7) : arcTint.opacity(0.62)
-            ctx.drawLayer { glow in
-                glow.addFilter(.shadow(color: col, radius: 4))
-                strokeSampled(into: &glow, l1, prog: effL1, col: col, width: 1.6, dashed: false)
-            }
+            strokeSampled(into: &ctx, l1, prog: effL1, col: col.opacity(0.24), width: 5.2, dashed: false)
+            strokeSampled(into: &ctx, l1, prog: effL1, col: col, width: 1.6, dashed: false)
         }
         if let l2 = route.leg2, effL2 > 0.01, !isEmergency {
-            ctx.drawLayer { glow in
-                glow.addFilter(.shadow(color: arcTint.opacity(0.88), radius: 6))
-                strokeSampled(into: &glow, l2, prog: effL2, col: arcTint, width: 2.0, dashed: false)
-            }
+            strokeSampled(into: &ctx, l2, prog: effL2, col: arcTint.opacity(0.26), width: 6.4, dashed: false)
+            strokeSampled(into: &ctx, l2, prog: effL2, col: arcTint, width: 2.0, dashed: false)
         }
         // Subtle hollow ATC alarm reticle centered cleanly on the exit pin itself during fault.
         if isEmergency, let pt2 = route.pt2, pt2.z > 0 {
@@ -4381,52 +4439,63 @@ struct FlightDeckRadarCanvas: View {
     private func drawHeadingTape(ctx: inout GraphicsContext, size: CGSize, col: Color) {
         let baseY = Double(size.height) - 29.5
         let centerX = Double(size.width) * 0.5
-        let headingDeg = ((cam.camLon.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
-        let pxPerDeg = 2.4
 
-        ctx.drawLayer { tape in
-            tape.clip(to: Path(CGRect(x: 24, y: baseY - 16, width: Double(size.width) - 48, height: 22)))
-            var line = Path()
-            line.move(to: CGPoint(x: 24, y: baseY))
-            line.addLine(to: CGPoint(x: Double(size.width) - 24, y: baseY))
-            tape.stroke(line, with: .color(.white.opacity(0.08)), lineWidth: 0.6)
+        if mapMode == "vector" {
+            // Flat world map spans all longitudes at once; draw a clean horizon rule instead of a mismatched local heading tape.
+            var horizon = Path()
+            horizon.move(to: CGPoint(x: 16, y: baseY + 3))
+            horizon.addLine(to: CGPoint(x: Double(size.width) - 16, y: baseY + 3))
+            ctx.stroke(horizon, with: .color(.white.opacity(0.08)), lineWidth: 0.6)
+        } else {
+            let headingDeg = ((cam.camLon.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
+            let pxPerDeg = 2.4
 
-            let startDeg = Int(floor(headingDeg - 82))
-            let endDeg = Int(ceil(headingDeg + 82))
-            for d in startDeg...endDeg where d % 5 == 0 {
-                let x = centerX + (Double(d) - headingDeg) * pxPerDeg
-                let fade = max(0, 1 - abs(x - centerX) / (Double(size.width) * 0.44))
-                let norm = ((d % 360) + 360) % 360
-                let major = norm % 30 == 0
-                let mid = norm % 15 == 0
-                var tick = Path()
-                tick.move(to: CGPoint(x: x, y: baseY))
-                tick.addLine(to: CGPoint(x: x, y: baseY - (major ? 5.5 : (mid ? 3.5 : 2.0))))
-                tape.stroke(tick, with: .color(Color(red: 0.86, green: 0.92, blue: 1.0).opacity((major ? 0.28 : (mid ? 0.16 : 0.08)) * fade)), lineWidth: major ? 0.9 : 0.6)
-                if major {
-                    // Ticks are longitudes of the meridians under the view.
-                    let lon = norm > 180 ? norm - 360 : norm
-                    let lbl = lon == 0 || abs(lon) == 180 ? "\(abs(lon))°" : "\(abs(lon))°\(lon > 0 ? "E" : "W")"
-                    let txt = Text(lbl).font(.system(size: 7.5, weight: .semibold, design: .monospaced)).foregroundStyle(Color(red: 0.86, green: 0.92, blue: 1.0).opacity(0.32 * fade))
-                    tape.draw(txt, at: CGPoint(x: x, y: baseY - 10))
+            ctx.drawLayer { tape in
+                tape.clip(to: Path(CGRect(x: 18, y: baseY - 17, width: Double(size.width) - 36, height: 24)))
+                var line = Path()
+                line.move(to: CGPoint(x: 18, y: baseY))
+                line.addLine(to: CGPoint(x: Double(size.width) - 18, y: baseY))
+                tape.stroke(line, with: .color(.white.opacity(0.10)), lineWidth: 0.6)
+
+                let startDeg = Int(floor(headingDeg - 82))
+                let endDeg = Int(ceil(headingDeg + 82))
+                for d in startDeg...endDeg where d % 5 == 0 {
+                    let x = centerX + (Double(d) - headingDeg) * pxPerDeg
+                    let rawFade = max(0, 1 - abs(x - centerX) / (Double(size.width) * 0.48))
+                    let fade = 0.28 + 0.72 * rawFade
+                    let norm = ((d % 360) + 360) % 360
+                    let major = norm % 30 == 0
+                    let mid = norm % 15 == 0
+                    var tick = Path()
+                    tick.move(to: CGPoint(x: x, y: baseY))
+                    tick.addLine(to: CGPoint(x: x, y: baseY - (major ? 5.5 : (mid ? 3.5 : 2.0))))
+                    tape.stroke(tick, with: .color(Color(red: 0.86, green: 0.92, blue: 1.0).opacity((major ? 0.34 : (mid ? 0.20 : 0.10)) * fade)), lineWidth: major ? 0.9 : 0.6)
+                    if major && x >= 34 && x <= Double(size.width) - 34 {
+                        let lon = norm > 180 ? norm - 360 : norm
+                        let lbl = lon == 0 || abs(lon) == 180 ? "\(abs(lon))°" : "\(abs(lon))°\(lon > 0 ? "E" : "W")"
+                        let txt = Text(lbl).font(.system(size: 8.5, weight: .semibold, design: .monospaced)).foregroundStyle(Color(red: 0.86, green: 0.92, blue: 1.0).opacity(0.46 * fade))
+                        tape.draw(txt, at: CGPoint(x: x, y: baseY - 10.5))
+                    }
                 }
+                var tri = Path()
+                tri.move(to: CGPoint(x: centerX, y: baseY + 1))
+                tri.addLine(to: CGPoint(x: centerX - 3, y: baseY + 4.5))
+                tri.addLine(to: CGPoint(x: centerX + 3, y: baseY + 4.5))
+                tri.closeSubpath()
+                tape.fill(tri, with: .color(col.opacity(0.82)))
             }
-            var tri = Path()
-            tri.move(to: CGPoint(x: centerX, y: baseY + 1))
-            tri.addLine(to: CGPoint(x: centerX - 3, y: baseY + 4.5))
-            tri.addLine(to: CGPoint(x: centerX + 3, y: baseY + 4.5))
-            tri.closeSubpath()
-            tape.fill(tri, with: .color(col.opacity(0.75)))
         }
 
         // Real readouts optically centered between the compass pointer and the boarding pass top edge.
-        let metaY = Double(size.height) - 14.0
-        let lonNorm = ((cam.camLon + 540).truncatingRemainder(dividingBy: 360)) - 180
-        let leftStr = mapMode == "vector" ? "平面地图" : String(format: "经度 %.0f°%@", abs(lonNorm), lonNorm >= 0 ? "E" : "W")
+        let metaY = Double(size.height) - 13.5
+        let metaCol = Color(red: 0.88, green: 0.92, blue: 0.99).opacity(0.50)
+        if mapMode != "vector" {
+            let lonNorm = ((cam.camLon + 540).truncatingRemainder(dividingBy: 360)) - 180
+            let leftStr = String(format: "经度 %.0f°%@", abs(lonNorm), lonNorm >= 0 ? "E" : "W")
+            ctx.draw(Text(leftStr).font(.system(size: 10, weight: .semibold)).monospacedDigit().tracking(0.5).foregroundStyle(metaCol), at: CGPoint(x: 16, y: metaY), anchor: .leading)
+        }
         let rightStr = exit.map { "落地 · \($0.chineseName)" } ?? "落地位置未知"
-        let metaCol = Color(red: 0.88, green: 0.92, blue: 0.99).opacity(0.42)
-        ctx.draw(Text(leftStr).font(.system(size: 9, weight: .semibold)).monospacedDigit().tracking(0.6).foregroundStyle(metaCol), at: CGPoint(x: 16, y: metaY), anchor: .leading)
-        ctx.draw(Text(rightStr).font(.system(size: 9, weight: .semibold)).tracking(0.6).foregroundStyle(metaCol), at: CGPoint(x: Double(size.width) - 16, y: metaY), anchor: .trailing)
+        ctx.draw(Text(rightStr).font(.system(size: 10, weight: .semibold)).tracking(0.5).foregroundStyle(metaCol), at: CGPoint(x: Double(size.width) - 16, y: metaY), anchor: .trailing)
     }
 
     /// Pins in two layers. `hoverLayer: false` draws the dots and their labels on the globe, which only
@@ -4465,29 +4534,74 @@ struct FlightDeckRadarCanvas: View {
 
         // Hover callouts: one short line, role · network · country.
         let origin = GuardGeoEngine.localOrigin()
-        var nodes: [(id: String, p: RoutePoint, code: String, ox: Double, oy: Double, tag: String, col: Color, big: Bool)] = [
-            ("mac", ptMac, "本机", 0, -12, origin.map { "本机 · \($0.city)" } ?? "本机", .white.opacity(0.88), false),
+        var nodes: [(id: String, p: RoutePoint, code: String, prefs: [(Double, Double)], tag: String, col: Color, big: Bool)] = [
+            ("mac", ptMac, "本机", [(-16, 13), (-18, -13), (0, 15), (-26, 2), (0, -15), (-28, 18)], origin.map { "本机 · \($0.city)" } ?? "本机", .white.opacity(0.88), false),
         ]
         func tag(_ role: String, _ code: String, _ g: GeoCountryInfo) -> String {
             code == g.iso ? "\(role) · \(g.chineseName)" : "\(role) · \(code) · \(g.chineseName)"
         }
         if let pt1 = route.pt1, let entry {
             let code = entryNetwork.map { GuardGeoEngine.ownerShortName($0.organization) } ?? entry.iso
-            nodes.append(("h1", pt1, code, -2, 13, tag("前置", code, entry), .white.opacity(0.92), false))
+            nodes.append(("h1", pt1, code, [(0, -15), (-14, -15), (0, 15), (-22, -20), (14, -18), (-20, 18)], tag("前置", code, entry), .white.opacity(0.92), false))
         }
         if let pt2 = route.pt2, let exit {
             let code = exitNetwork.map { GuardGeoEngine.ownerShortName($0.organization) } ?? exit.iso
-            nodes.append(("h2", pt2, code, 0, 14, tag("落地", code, exit), accent, true))
+            nodes.append(("h2", pt2, code, [(10, 16), (0, 16), (22, 14), (16, -15), (0, 24), (28, 22)], tag("落地", code, exit), accent, true))
         }
 
-        var hovered: (id: String, p: RoutePoint, code: String, ox: Double, oy: Double, tag: String, col: Color, big: Bool)? = nil
+        // First draw all pins (and track dot rects as obstacles so labels never sit on top of another pin dot).
+        let pinObstacles: [CGRect] = nodes.compactMap { nd in
+            guard nd.p.z > -0.05 else { return nil }
+            let r: Double = nd.big ? 7.5 : 6.0
+            return CGRect(x: nd.p.x - r, y: nd.p.y - r, width: r * 2, height: r * 2)
+        }
+        var placedLabels: [CGRect] = []
+        var hovered: (id: String, p: RoutePoint, code: String, tag: String, col: Color, big: Bool)? = nil
+
+        // Place exit label first (highest priority), then front, then local origin so collision shifts never push the exit away.
+        let orderedForLabels = nodes.reversed()
+        var labelCenters: [String: CGPoint] = [:]
+        if !hoverLayer {
+            let safeBounds = CGRect(x: 14, y: 48, width: max(40, Double(size.width) - 28), height: max(40, Double(size.height) - 86))
+            for nd in orderedForLabels {
+                guard nd.p.z > -0.05 else { continue }
+                let resolved = ctx.resolve(Text(nd.code).font(.system(size: nd.big ? 10.0 : 9.0, weight: .bold, design: .monospaced)))
+                let m = resolved.measure(in: CGSize(width: 140, height: 20))
+                let w = Double(m.width) + 6, h = Double(m.height) + 3
+                var bestPt = CGPoint(x: nd.p.x + nd.prefs[0].0, y: nd.p.y + nd.prefs[0].1)
+                var bestPenalty = Double.infinity
+                for (ox, oy) in nd.prefs {
+                    let cx = min(max(nd.p.x + ox, safeBounds.minX + w / 2), safeBounds.maxX - w / 2)
+                    let cy = min(max(nd.p.y + oy, safeBounds.minY + h / 2), safeBounds.maxY - h / 2)
+                    let rect = CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+                    var penalty = hypot(cx - nd.p.x, cy - nd.p.y) * 0.04
+                    for placed in placedLabels where rect.insetBy(dx: -2, dy: -1.5).intersects(placed) {
+                        let inter = rect.insetBy(dx: -2, dy: -1.5).intersection(placed)
+                        penalty += Double(inter.width * inter.height) * 4.0 + 400.0
+                    }
+                    for dot in pinObstacles where rect.intersects(dot) {
+                        penalty += 180.0
+                    }
+                    if penalty < bestPenalty {
+                        bestPenalty = penalty
+                        bestPt = CGPoint(x: cx, y: cy)
+                    }
+                    if penalty < 1.5 { break }
+                }
+                let finalRect = CGRect(x: Double(bestPt.x) - w / 2, y: Double(bestPt.y) - h / 2, width: w, height: h)
+                placedLabels.append(finalRect)
+                labelCenters[nd.id] = bestPt
+            }
+            _ = pinObstacles.count
+        }
+
         for nd in nodes {
             guard nd.p.z > -0.05 else { continue }
             let isH: Bool
             if let hp = cam.hoverPoint {
                 isH = hypot(Double(hp.x) - nd.p.x, Double(hp.y) - nd.p.y) < 26
             } else { isH = false }
-            if isH { hovered = nd }
+            if isH { hovered = (nd.id, nd.p, nd.code, nd.tag, nd.col, nd.big) }
             guard hoverLayer ? isH : true else { continue }
 
             // On the light layer only the hovered pin is redrawn, a little larger.
@@ -4497,10 +4611,17 @@ struct FlightDeckRadarCanvas: View {
             ctx.fill(Path(ellipseIn: CGRect(x: nd.p.x - innerR, y: nd.p.y - innerR, width: innerR * 2, height: innerR * 2)), with: .color(nd.col))
             guard !hoverLayer else { continue }
 
+            let center = labelCenters[nd.id] ?? CGPoint(x: nd.p.x + nd.prefs[0].0, y: nd.p.y + nd.prefs[0].1)
+            if hypot(Double(center.x) - nd.p.x, Double(center.y) - nd.p.y) > 19.5 {
+                var leader = Path()
+                leader.move(to: CGPoint(x: nd.p.x, y: nd.p.y))
+                leader.addLine(to: center)
+                ctx.stroke(leader, with: .color(nd.col.opacity(0.32)), lineWidth: 0.7)
+            }
             let lbl = Text(nd.code)
-                .font(.system(size: nd.big ? 9.5 : 8.0, weight: .bold, design: .monospaced))
-                .foregroundStyle(nd.big ? accent : .white.opacity(0.72))
-            ctx.draw(lbl, at: CGPoint(x: nd.p.x + nd.ox, y: nd.p.y + nd.oy))
+                .font(.system(size: nd.big ? 10.0 : 9.0, weight: .bold, design: .monospaced))
+                .foregroundStyle(nd.big ? accent : .white.opacity(0.78))
+            ctx.draw(lbl, at: center)
         }
         guard hoverLayer else { return }
 
@@ -4528,7 +4649,7 @@ struct FlightDeckRadarCanvas: View {
             lp.addLine(to: CGPoint(x: ex + dirX * 8, y: ey))
             ctx.stroke(lp, with: .color(h.col.opacity(cam.reticleOpen)), lineWidth: 0.9)
 
-            let resolved = ctx.resolve(Text(h.tag).font(.system(size: 8.5, weight: .semibold, design: .monospaced)).foregroundStyle(.white))
+            let resolved = ctx.resolve(Text(h.tag).font(.system(size: 9.5, weight: .semibold, design: .monospaced)).foregroundStyle(.white))
             let tSize = resolved.measure(in: CGSize(width: 220, height: 22))
             let bw = tSize.width + 12, bh: Double = 18
             let bx = dirX > 0 ? ex + 8 : ex - 8 - bw
@@ -4560,19 +4681,22 @@ struct FlightDeckIPRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Text("固定出口 IP")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.44))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.46))
                 Button {
                     GuardHaptics.levelChange()
                     GuardSoundEngine.flap()
                     withAnimation(motion ? GuardTokens.snappy : nil) { privacyMode.toggle() }
                 } label: {
                     PrivacyEyeGlyph(hidden: privacyMode)
-                        .foregroundStyle(.white.opacity(0.58))
+                        .foregroundStyle(.white.opacity(0.60))
+                        .frame(width: 24, height: 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(privacyMode ? "恢复显示出口 IP" : "开启隐私遮罩")
                 .help(privacyMode ? "恢复显示出口 IP (⌥⌘P)" : "开启隐私遮罩 (⌥⌘P)")
             }
 
@@ -4713,10 +4837,9 @@ struct FlightDeckMasterSwitch: View {
     @GuardViewState private var hovered = false
     @GuardViewState private var hoverX: CGFloat = 0.5
     @GuardViewState private var hoverSheenX: CGFloat = -1.2
-    @GuardViewState private var releaseBurst = false
 
     private var isGuarded: Bool { phase == "GUARDED" }
-    private var isEmergency: Bool { ["BLOCKED", "COOLDOWN", "ERROR", "UNAVAILABLE"].contains(phase) }
+    private var isEmergency: Bool { ["BLOCKED", "COOLDOWN", "ERROR", "UNAVAILABLE", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "RESTORING"].contains(phase) }
     private var isPausedOrLocked: Bool { ["PAUSED", "ORDINARY_LOCKED"].contains(phase) }
 
     var body: some View {
@@ -4724,16 +4847,21 @@ struct FlightDeckMasterSwitch: View {
             let w = geo.size.width
             ZStack {
                 if !connected {
-                    buttonBody(
-                        fill: AnyShapeStyle(Color.white.opacity(hovered ? 0.11 : 0.07)),
-                        stroke: Color.white.opacity(0.16),
-                        textColor: .white.opacity(0.92),
-                        title: "重新连接本机后台",
-                        shadowColor: .clear
-                    )
-                    .onTapGesture {
+                    Button {
+                        GuardHaptics.tap()
+                        GuardSoundEngine.tick()
                         onReconnect()
+                    } label: {
+                        buttonBody(
+                            fill: AnyShapeStyle(Color.white.opacity(hovered ? 0.11 : 0.07)),
+                            stroke: Color.white.opacity(0.16),
+                            textColor: .white.opacity(0.92),
+                            title: "重新连接本机后台",
+                            shadowColor: .clear
+                        )
                     }
+                    .buttonStyle(CockpitKeyPressStyle())
+                    .accessibilityLabel("重新连接本机后台")
                 } else if isStarting {
                     // Atomic fail-closed startup verification (daemon executes arm() transactionally); show clean live status without a false cancel affordance.
                     buttonBody(
@@ -4814,14 +4942,6 @@ struct FlightDeckMasterSwitch: View {
                 }
             }
             .animation(motion ? GuardTokens.smooth : nil, value: phase)
-            .overlay {
-                if releaseBurst && motion {
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .stroke(Color.orange.opacity(0.0), lineWidth: 2.0)
-                        .scaleEffect(1.06)
-                        .allowsHitTesting(false)
-                }
-            }
             .onContinuousHover { hp in
                 switch hp {
                 case .active(let pt):
@@ -5054,12 +5174,9 @@ struct PassportAboutView: View {
     @ObservedObject var live: LiveStore
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
-    @GuardViewState private var hoverNorm = CGPoint(x: 0.5, y: 0.5)
-    @GuardViewState private var cardHovered = false
-    @GuardViewState private var hoveredISO: String? = nil
     @GuardViewState private var copiedSummary = false
 
-    private struct VerifiedExitMedal: Identifiable {
+    fileprivate struct VerifiedExitMedal: Identifiable {
         let id: String
         let iso: String
         let countryName: String
@@ -5092,14 +5209,15 @@ struct PassportAboutView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.16.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
     }
 
     private var revLabel: String {
         live.snapshot?.recoveryRevision.map { "REV \($0)" } ?? "REV --"
     }
 
-    private var appIconImage: NSImage? {
+    /// Cached once per process so cursor hover tilts never hit the filesystem at 60–120Hz.
+    fileprivate static let cachedAppIcon: NSImage? = {
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let img = NSImage(contentsOf: url) {
             return img
@@ -5110,12 +5228,15 @@ struct PassportAboutView: View {
             return img
         }
         return NSApp?.applicationIconImage
-    }
+    }()
 
     var body: some View {
         VStack(spacing: 12) {
-            hardwareIdentityCard
-                .padding(.top, 4)
+            PassportHardwareCard(
+                appVersion: appVersion,
+                medals: verifiedMedals
+            )
+            .padding(.top, 4)
 
             bottomTelemetryStrip
         }
@@ -5123,52 +5244,120 @@ struct PassportAboutView: View {
     }
 
     @ViewBuilder
-    private var hardwareIdentityCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+    private var bottomTelemetryStrip: some View {
+        let unhealthy = !live.connected || !live.dailyReady || live.isFaultOrRecoveryPhase
+        let isSleep = live.phase == "SLEEP_HOLD"
+        let stripTint: Color? = isSleep ? Color(red: 0.48, green: 0.78, blue: 1.0) : (live.phase == "ORDINARY_LOCKED" ? .orange : nil)
+        let needsBackendAction = LiveStore.hasBundledBackendInstaller && (!live.connected || !live.dailyReady)
+        GuardCard(padding: 11) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    LiveSignalBarsGlyph(active: live.connected, emergency: unhealthy && stripTint == nil, tint: stripTint, animating: false)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(live.connected ? "后台服务运行中" : "本机后台未连接")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.90))
+                        Text(live.aboutStatusSubtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(unhealthy ? (stripTint ?? theme.danger) : .secondary)
+                    }
+                    Spacer(minLength: 6)
+                    if needsBackendAction {
+                        Button {
+                            GuardHaptics.confirm()
+                            GuardSoundEngine.tick()
+                            live.installOrUpgradeBackend()
+                        } label: {
+                            Text(live.installingBackend ? "处理中…" : (live.connected ? "更新后台" : "安装后台"))
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(GlassSecondaryButtonStyle(compact: true, caution: true))
+                        .disabled(live.installingBackend || (live.connected && live.phase != "PAUSED"))
+                        .help(live.connected && live.phase != "PAUSED" ? "请先暂停保护后再更新后台" : "使用管理员授权安装或更新后台服务")
+                    }
+                    Button {
+                        let summary = "RouteGuard v\(appVersion) · \(revLabel) · phase=\(live.phase) · checks=\(live.passedChecksCount)/\(live.totalChecksCount)"
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(summary, forType: .string)
+                        withAnimation(motion ? GuardTokens.snappy : nil) { copiedSummary = true }
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_400_000_000)
+                            withAnimation(motion ? GuardTokens.snappy : nil) { copiedSummary = false }
+                        }
+                    } label: {
+                        Label(copiedSummary ? "已复制" : "复制摘要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                }
+                if needsBackendAction && !live.backendInstallError.isEmpty {
+                    Text(live.backendInstallError)
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
+/// Isolated tilt + foil hardware card so 60–120Hz cursor hover never re-runs MMDB lookups in PassportAboutView.
+private struct PassportHardwareCard: View {
+    let appVersion: String
+    let medals: [PassportAboutView.VerifiedExitMedal]
+
+    @Environment(\.flightDeckTheme) private var theme
+    @Environment(\.guardMotion) private var motion
+    @GuardViewState private var hoverNorm = CGPoint(x: 0.5, y: 0.5)
+    @GuardViewState private var cardHovered = false
+    @GuardViewState private var hoveredISO: String? = nil
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: GuardTokens.cardRadius, style: .continuous)
         let tiltX: Double = (cardHovered && motion) ? Double((0.5 - hoverNorm.y) * 12.0) : 0.0
         let tiltY: Double = (cardHovered && motion) ? Double((hoverNorm.x - 0.5) * 14.0) : 0.0
 
         VStack(alignment: .leading, spacing: 12) {
-            // Top Row: Native macOS AppIcon (no redundant double border!) + Title + Spec Pill
             HStack(alignment: .center, spacing: 11) {
-                if let nsImg = appIconImage {
+                if let nsImg = PassportAboutView.cachedAppIcon {
                     Image(nsImage: nsImg)
                         .resizable()
                         .interpolation(.high)
-                        .frame(width: 56, height: 56)
-                        .shadow(color: theme.accent.opacity(0.22), radius: 10, y: 2)
+                        .scaledToFill()
+                        .scaleEffect(1.22)
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 10.5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10.5, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
+                        )
+                        .shadow(color: .black.opacity(0.42), radius: 7, y: 2.5)
                 } else {
-                    MorphingShieldGlyph(guarded: true, emergency: false, size: 34)
-                        .frame(width: 52, height: 52)
+                    MorphingShieldGlyph(guarded: true, emergency: false, size: 32)
+                        .frame(width: 44, height: 44)
                 }
 
-                VStack(alignment: .leading, spacing: 2.5) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("线路保护")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white.opacity(0.96))
-                    Text("ROUTEGUARD · v\(appVersion)")
+                    Text("ROUTEGUARD")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .tracking(0.7)
-                        .foregroundStyle(theme.accent.opacity(0.92))
-                    Text("固定双跳线路保护")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.48))
+                        .tracking(1.0)
+                        .foregroundStyle(theme.accent.opacity(0.90))
                 }
 
                 Spacer(minLength: 4)
 
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(revLabel)
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.86))
-                        .padding(.horizontal, 7.5)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.08), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6))
-                }
+                Text("v\(appVersion)")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 3.5)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.65))
             }
 
-            // Brushed metallic separator
             Rectangle()
                 .fill(
                     LinearGradient(
@@ -5179,16 +5368,19 @@ struct PassportAboutView: View {
                 )
                 .frame(height: 0.8)
 
-            // Bottom Row: Single-line laser-engraved exit medal(s) left + clean monospaced IP right (zero stacked redundancy)
             HStack(alignment: .center, spacing: 8) {
                 HStack(spacing: 5) {
-                    let single = verifiedMedals.count == 1
-                    ForEach(verifiedMedals) { medal in
+                    let single = medals.count == 1
+                    ForEach(medals) { medal in
                         let isH = hoveredISO == medal.id
+                        let medalLabel: String = {
+                            guard single, let callsign = medal.callsign else { return medal.iso }
+                            return "\(medal.iso) · \(callsign)"
+                        }()
                         HStack(spacing: 4) {
                             CountryFlagBadge(iso: medal.iso, width: 14, height: 9.5)
-                            Text(single ? (medal.callsign.map { "\(medal.iso) · \($0)" } ?? medal.iso) : medal.iso)
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            Text(medalLabel)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundStyle(.white.opacity(0.94))
                         }
                         .padding(.horizontal, 7.5)
@@ -5204,9 +5396,9 @@ struct PassportAboutView: View {
                     }
                 }
                 Spacer(minLength: 6)
-                if let activeMedal = verifiedMedals.first(where: { $0.id == hoveredISO }) ?? verifiedMedals.first {
+                if let activeMedal = medals.first(where: { $0.id == hoveredISO }) ?? medals.first {
                     HStack(spacing: 5) {
-                        if verifiedMedals.count > 1 && hoveredISO != nil {
+                        if medals.count > 1 && hoveredISO != nil {
                             Text(activeMedal.countryName)
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.68))
@@ -5226,7 +5418,7 @@ struct PassportAboutView: View {
                 }
             }
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, 14)
         .padding(.vertical, 14)
         .background {
             ZStack {
@@ -5235,7 +5427,6 @@ struct PassportAboutView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                // Subtle engraved orbital rings eliminating black dead space
                 Canvas { ctx, size in
                     let center = CGPoint(x: size.width * 0.86, y: size.height * 0.56)
                     for r in stride(from: 28.0, through: 112.0, by: 28.0) {
@@ -5243,13 +5434,11 @@ struct PassportAboutView: View {
                         ctx.stroke(Path(ellipseIn: rect), with: .color(theme.accent.opacity(0.065)), lineWidth: 0.8)
                     }
                 }
-                // Brushed diagonal metallic sheen
                 LinearGradient(
                     colors: [.clear, Color.white.opacity(0.055), .clear, theme.accent.opacity(0.09), .clear],
                     startPoint: UnitPoint(x: hoverNorm.x - 0.5, y: 0),
                     endPoint: UnitPoint(x: hoverNorm.x + 0.5, y: 1)
                 )
-                // Holographic foil cursor highlight
                 if cardHovered {
                     RadialGradient(
                         colors: [theme.accent.opacity(0.24), Color.white.opacity(0.11), .clear],
@@ -5293,38 +5482,6 @@ struct PassportAboutView: View {
             case .ended:
                 cardHovered = false
                 hoverNorm = CGPoint(x: 0.5, y: 0.5)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var bottomTelemetryStrip: some View {
-        GuardCard(padding: 11) {
-            HStack(spacing: 10) {
-                LiveSignalBarsGlyph(active: live.connected, emergency: !live.connected, animating: false)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(live.connected ? "后台服务运行中" : "本机后台未连接")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.90))
-                    Text(live.connected ? "\(revLabel) · 保护已就绪" : "请检查系统 LaunchDaemon 状态")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 6)
-                Button {
-                    let summary = "RouteGuard v\(appVersion) · \(revLabel) · phase=\(live.phase) · checks=\(live.passedChecksCount)/\(live.totalChecksCount)"
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(summary, forType: .string)
-                    withAnimation(motion ? GuardTokens.snappy : nil) { copiedSummary = true }
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_400_000_000)
-                        withAnimation(motion ? GuardTokens.snappy : nil) { copiedSummary = false }
-                    }
-                } label: {
-                    Label(copiedSummary ? "已复制" : "复制摘要", systemImage: copiedSummary ? "checkmark" : "doc.on.doc")
-                        .font(.caption2.weight(.medium))
-                }
-                .buttonStyle(GlassSecondaryButtonStyle(compact: true))
             }
         }
     }
@@ -5502,8 +5659,9 @@ struct LiveSignalBarsGlyph: View {
     var animating: Bool? = nil
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
+    @Environment(\.controlActiveState) private var controlActive
 
-    private var moving: Bool { motion && active && (animating ?? true) }
+    private var moving: Bool { motion && active && (animating ?? true) && controlActive != .inactive }
 
     private static let activeStaticHeights: [CGFloat] = [6.0, 11.0, 8.0, 10.0]
     private static let idleHeights: [CGFloat] = [3.5, 5.0, 4.0, 3.0]
@@ -5615,34 +5773,39 @@ struct TelemetryMatrixGrid: View {
         let shadowColor: Color = (scanBoost > 0.2 || isHover) ? (cell.passed == false ? theme.danger : theme.accent).opacity(0.65) : .clear
         let scale: CGFloat = appeared ? (isHover ? 1.24 : CGFloat(1.0 + 0.12 * scanBoost)) : 0.72
 
-        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-            .fill(fillColor)
-            .frame(width: 22, height: 11)
-            .overlay(
-                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                    .strokeBorder(strokeColor, lineWidth: strokeW)
-            )
-            .shadow(color: shadowColor, radius: isHover ? 5 : 4)
-            .scaleEffect(scale)
-            .opacity(appeared ? 1.0 : 0.0)
-            .animation(motion ? GuardTokens.tactile : nil, value: isHover)
-            // New results light up one by one in the order the checks really finished.
-            .animation(motion ? GuardTokens.snappy.delay(Double(completionRank) * 0.035) : nil, value: cell.passed)
-            .animation(motion ? GuardTokens.snappy.delay(Double(completionRank) * 0.035) : nil, value: cell.checkedAt)
-            .animation(motion ? GuardTokens.snappy.delay(Double(globalIdx) * 0.012) : nil, value: appeared)
-            .onHover { inside in
-                if inside {
-                    if hoveredID != cell.id { GuardHaptics.scrubDetent() }
-                    hoveredID = cell.id
-                } else if hoveredID == cell.id {
-                    hoveredID = nil
-                }
+        Button {
+            GuardHaptics.confirm()
+            GuardSoundEngine.tick()
+            onSelectGroup?(cell.groupIndex)
+        } label: {
+            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                .fill(fillColor)
+                .frame(width: 22, height: 11)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .strokeBorder(strokeColor, lineWidth: strokeW)
+                )
+                .shadow(color: shadowColor, radius: isHover ? 5 : 4)
+                .scaleEffect(scale)
+                .opacity(appeared ? 1.0 : 0.0)
+                .animation(motion ? GuardTokens.tactile : nil, value: isHover)
+                // New results light up one by one in the order the checks really finished.
+                .animation(motion ? GuardTokens.snappy.delay(Double(completionRank) * 0.035) : nil, value: cell.passed)
+                .animation(motion ? GuardTokens.snappy.delay(Double(completionRank) * 0.035) : nil, value: cell.checkedAt)
+                .animation(motion ? GuardTokens.snappy.delay(Double(globalIdx) * 0.012) : nil, value: appeared)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(cell.groupTitle) \(cell.label)：\(cell.passed == true ? "通过" : (cell.passed == false ? "异常" : "待检"))")
+        .onHover { inside in
+            if inside {
+                if hoveredID != cell.id { GuardHaptics.scrubDetent() }
+                hoveredID = cell.id
+            } else if hoveredID == cell.id {
+                hoveredID = nil
             }
-            .onTapGesture {
-                GuardHaptics.confirm()
-                GuardSoundEngine.tick()
-                onSelectGroup?(cell.groupIndex)
-            }
+        }
     }
 
     var body: some View {
@@ -5652,30 +5815,7 @@ struct TelemetryMatrixGrid: View {
         let completionOrder = cells.sorted { ($0.checkedAt ?? .infinity) < ($1.checkedAt ?? .infinity) }.map(\.id)
 
         GuardCard(padding: 12, accent: failedCount > 0 ? theme.danger : (isGuarded ? theme.accent : nil)) {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 6) {
-                    LiveSignalBarsGlyph(active: isGuarded || isScanning, emergency: failedCount > 0, animating: isScanning)
-                    if let hovered = hoveredCell {
-                        Text("\(hovered.groupTitle) · \(hovered.label)")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.94))
-                            .lineLimit(1)
-                            .transition(.opacity)
-                        Spacer(minLength: 4)
-                        let badgeText = hovered.passed == true ? "通过" : (hovered.passed == false ? "异常" : "待检")
-                        let badgeColor: Color = hovered.passed == true ? theme.accent : (hovered.passed == false ? theme.danger : .secondary)
-                        Text(badgeText)
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(badgeColor)
-                    } else {
-                        Text(isScanning ? "正在逐项检查…" : "检查结果")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                    }
-                }
-                .animation(motion ? GuardTokens.tap : nil, value: hoveredID)
-
+            VStack(alignment: .leading, spacing: 8) {
                 TimelineView(.animation(minimumInterval: (motion && isScanning) ? (1.0 / 30.0) : 2.0, paused: !(motion && isScanning))) { tl in
                     let wavePos: Double = (isScanning && motion)
                         ? ((tl.date.timeIntervalSinceReferenceDate * 14.0).truncatingRemainder(dividingBy: 28.0) - 2.0)
@@ -5706,7 +5846,33 @@ struct TelemetryMatrixGrid: View {
                         }
                     }
                 }
+
+                if hoveredCell != nil || isScanning {
+                    HStack(spacing: 6) {
+                        LiveSignalBarsGlyph(active: isGuarded || isScanning, emergency: failedCount > 0, animating: isScanning)
+                        if let hovered = hoveredCell {
+                            Text("\(hovered.groupTitle) · \(hovered.label)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.94))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            let badgeText = hovered.passed == true ? "通过" : (hovered.passed == false ? "异常" : "待检")
+                            let badgeColor: Color = hovered.passed == true ? theme.accent : (hovered.passed == false ? theme.danger : .secondary)
+                            Text(badgeText)
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(badgeColor)
+                        } else {
+                            Text("正在逐项检查…")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                        }
+                    }
+                    .padding(.top, 2)
+                    .transition(.opacity)
+                }
             }
+            .animation(motion ? GuardTokens.tap : nil, value: hoveredID)
         }
         .onAppear { appeared = true }
     }
@@ -5763,6 +5929,7 @@ struct IsolationTunnelDiagram: View {
     let exitGeo: GeoCountryInfo?
     let guarded: Bool
     var hoveredAppName: String? = nil
+    var proxyName: String = "代理客户端"
 
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
@@ -5771,26 +5938,29 @@ struct IsolationTunnelDiagram: View {
         let boosted = hoveredAppName != nil
         GuardCard(padding: 11, accent: guarded ? theme.accent : nil) {
             VStack(spacing: 8.5) {
-                // Lane 1: Protected Apps -> UID/TUN Physical Isolation -> Fixed Exit
+                // Lane 1: Protected Apps -> Isolated Fixed Exit (endpoints lock layoutPriority so center stream never crushes labels)
                 HStack(spacing: 8) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 7) {
                         if !apps.isEmpty {
-                            OverlappingAppStack(apps: apps, guarded: guarded, chipSize: 21)
+                            OverlappingAppStack(apps: apps, guarded: guarded, chipSize: 20, maxVisible: 3)
                         } else {
                             Image(systemName: "app.dashed")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        VStack(alignment: .leading, spacing: 1) {
+                        VStack(alignment: .leading, spacing: 1.5) {
                             Text(hoveredAppName ?? "\(apps.count) 项目标")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.94))
                                 .lineLimit(1)
-                            Text(boosted ? "悬停联动脉冲" : (guarded ? "UID 物理隔离" : "待启用隔离"))
-                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                            Text(guarded ? "独立隔离通道" : "待启用隔离")
+                                .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(guarded || boosted ? theme.accent : .secondary)
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
+                    .layoutPriority(2)
 
                     // Center: Animated Encrypted Data Stream
                     ZStack {
@@ -5813,36 +5983,42 @@ struct IsolationTunnelDiagram: View {
                             thickness: boosted ? 2.2 : 1.8
                         )
                     }
+                    .frame(minWidth: 24, maxWidth: .infinity)
                     .frame(height: 16)
+                    .layoutPriority(-1)
 
                     // Right: Locked Exit Endpoint
                     HStack(spacing: 5) {
                         MorphingShieldGlyph(guarded: guarded, emergency: false, size: 14)
-                        VStack(alignment: .trailing, spacing: 1) {
+                        VStack(alignment: .trailing, spacing: 1.5) {
                             HStack(spacing: 4) {
                                 if let exitGeo { CountryFlagBadge(iso: exitGeo.iso, width: 13, height: 9) }
                                 Text(exitGeo?.iso ?? "--")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                     .foregroundStyle(guarded ? theme.accent : .white.opacity(0.76))
                             }
-                            Text(guarded ? "TUN 零泄露" : "固定出口")
-                                .font(.system(size: 8.5, weight: .medium))
+                            Text(guarded ? "隔离防泄露" : "固定出口")
+                                .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                     }
+                    .layoutPriority(2)
                 }
 
                 HairlineDivider()
 
-                // Lane 2: Everyday Unprotected Apps -> Original Clash Rules (Zero Interference)
+                // Lane 2: Everyday Unprotected Apps -> Original Proxy Rules (Zero Interference)
                 HStack(spacing: 7) {
                     HStack(spacing: 4) {
                         Image(systemName: "safari")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.42))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.46))
                         Text("其余日常应用")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.48))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.52))
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Canvas { ctx, size in
                         let midY = size.height / 2
@@ -5852,9 +6028,12 @@ struct IsolationTunnelDiagram: View {
                         ctx.stroke(p, with: .color(Color.white.opacity(0.18)), style: StrokeStyle(lineWidth: 1.0, dash: [3.5, 3.5]))
                     }
                     .frame(height: 10)
-                    Text("保留原 Clash 分流")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.46))
+                    let spacedProxy = proxyName.unicodeScalars.first.map(\.isASCII) == true ? " \(proxyName) " : proxyName
+                    Text("保留原\(spacedProxy)分流")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.50))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
@@ -5948,10 +6127,12 @@ struct ActionableEmptyState: View {
                 Text(title)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.86))
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
             }
             if let actionTitle, let onAction {
                 Button {
@@ -6025,10 +6206,10 @@ struct ThemeSwatchPicker: View {
 
                     if isSelected {
                         ZStack {
-                            Circle().fill(item.accent).frame(width: 13, height: 13)
+                            Circle().fill(item.accent).frame(width: 14, height: 14)
                             AnimatedCheckGlyph(drawn: true)
-                                .stroke(item.ctaText, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
-                                .frame(width: 6.5, height: 6.5)
+                                .stroke(Color(red: 0.04, green: 0.08, blue: 0.11), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                                .frame(width: 7, height: 7)
                         }
                         .offset(x: -3, y: 3)
                     }

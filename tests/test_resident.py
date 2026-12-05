@@ -2,7 +2,7 @@ import unittest,errno,json,tempfile
 from pathlib import Path
 from unittest.mock import Mock,patch
 from lifecycle import Cooldown
-from launch_gate import LaunchGate
+from launch_gate import LaunchGate, LaunchGateInventoryDrift
 from resident import Resident
 from guardlib import BLOCK
 from support import make_resident
@@ -41,14 +41,31 @@ class LifecycleTests(unittest.TestCase):
     def test_confirmed_denied_launch_keeps_existing_deadline(self):
         g=make_resident(self);g.startup_browser_verified=False;g.browser_release=None;g.m={};g.config_job=None;g.inventory_job=None;g.config_generation=0;g.cooldown=Cooldown(190);g.fw=Mock();g.gate=Mock();g.gatecheck=Mock();g.emit=Mock();g.trip=Mock()
         g.gate.confirm_denied_processes.return_value={10:{'decision':'DENY'}}
-        with patch('resident.protected_processes',return_value={10:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'}),patch('resident.stop_protected_apps',return_value={'stableZero':True}),patch('resident.transition'):
+        with patch('resident.AUTH_EXEC_SETTLE_SECONDS',0.0),patch('resident.protected_processes',return_value={10:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'}),patch('resident.stop_protected_apps',return_value={'stableZero':True}),patch('resident.transition'):
             self.assertTrue(g.handle_locked_launch())
         self.assertEqual(g.cooldown.deadline,190);g.trip.assert_not_called();g.gatecheck.assert_called_once_with(True)
     def test_unconfirmed_launch_cannot_keep_ordinary_network(self):
         g=make_resident(self);g.startup_browser_verified=False;g.browser_release=None;g.m={};g.config_job=None;g.inventory_job=None;g.config_generation=0;g.fw=Mock();g.gate=Mock();g.gate.confirm_denied_processes.return_value=None;g.trip=Mock();g.restore_ordinary=Mock()
-        with patch('resident.protected_processes',return_value={10:'chrome'}),patch('resident.stop_protected_apps',return_value={'stableZero':True}),patch('resident.transition'):
+        with patch('resident.AUTH_EXEC_SETTLE_SECONDS',0.0),patch('resident.protected_processes',return_value={10:'chrome'}),patch('resident.stop_protected_apps',return_value={'stableZero':True}),patch('resident.transition'):
             g.handle_locked_launch(ordinary=True)
         g.trip.assert_called_once();g.restore_ordinary.assert_not_called()
+    def test_handle_locked_launch_lets_santa_finish_auth_exec_after_pf_block(self):
+        order=[]
+        g=make_resident(self);g.m={};g.fw=Mock();g.gate=Mock();g.gatecheck=Mock();g.emit=Mock();g.trip=Mock()
+        g.fw.load.side_effect=lambda x:order.append('block')
+        g.gate.confirm_denied_processes.return_value={10:{'decision':'DENY'}}
+        # First poll sees in-flight AUTH_EXEC pid, second poll sees it killed by Santa before stop_protected_apps runs.
+        polls=[{10:'/Users/u/codex'}, {}]
+        def fake_procs(_):
+            res = polls.pop(0) if polls else {}
+            order.append('poll:' + str(bool(res)))
+            return res
+        with patch('resident.protected_processes',side_effect=fake_procs), \
+                patch('resident.stop_protected_apps',side_effect=lambda m:(order.append('stop') or {'stableZero':True})), \
+                patch('resident.transition'):
+            self.assertTrue(g.handle_locked_launch())
+        self.assertEqual(order, ['poll:True', 'block', 'poll:False', 'stop'])
+        g.trip.assert_not_called()
     def pending_probe_guard(self,started,submitted=None):
         g=make_resident(self);g.startup_browser_verified=False;g.browser_release=None;g.m={};g.config_job=None;g.inventory_job=None;g.config_generation=0;g.state={'phase':'GUARDED'};g.proof_job=None;g.last_proof=100;g.warm_job=None;g.last_warm=100;g.last_security=100;g.last_inventory=100;g.last_probe=99;g.last_leak=100;g.leak_job=None
         job=Mock();job.done.return_value=False;g.ip_job=(job,{'submitted':submitted} if started is None else {'submitted':started,'started':started});g.check_structure=Mock();g.gate=Mock();g.pool=Mock()
@@ -110,4 +127,59 @@ class LifecycleTests(unittest.TestCase):
         g=make_resident(self);g.startup_browser_verified=False;g.browser_release=None;g.m={};g.config_job=None;g.inventory_job=None;g.config_generation=0;g.gate=Mock();g.thaw=Mock();g.cooldown=Cooldown(300);g.state={'phase':'GUARDED'}
         with tempfile.TemporaryDirectory() as d,patch('resident.BASE',Path(d)),patch('resident.RUN',Path(d)),patch('guard_service.Guard.pause') as base,patch('resident.stop_protected_apps') as kill:
             g.pause();kill.assert_not_called();base.assert_called_once();g.thaw.assert_called_once();self.assertIsNone(g.cooldown.deadline)
+    def test_trip_recovers_from_inventory_drift_and_starts_cooldown(self):
+        with tempfile.TemporaryDirectory() as d,patch('resident.BASE',Path(d)),patch('resident.transition'),patch('resident.stop_protected_apps',return_value={'stableZero':True}):
+            g=make_resident(self);g.startup_browser_verified=False;g.browser_release=None;g.m={};g.config_job=None;g.inventory_job=None;g.config_generation=0;g.state={};g.cooldown=Cooldown();g.frozen={};g.emit=Mock();g.fw=Mock();g.gate=Mock()
+            g.gate.block.side_effect=LaunchGateInventoryDrift('Application effective execution decision is not BLOCK: changed')
+            g.trip('update-drift')
+            g.gate.prepare.assert_called_once()
+            self.assertTrue(g.state['strictLaunchGateAvailable'])
+            self.assertEqual(g.state['phase'], 'COOLDOWN')
+            self.assertIsNotNone(g.cooldown.deadline)
+            g.emit.assert_any_call('APP_UPDATED_ON_STOP_REPREPARED')
+    def test_blocked_phase_never_enters_cooldown_without_deadline(self):
+        g=make_resident(self);g.m={'apps':[]};g.state={'phase':'BLOCKED','strictLaunchGateAvailable':True};g.cooldown=Cooldown(None);g.last_security=0.0;g.config_job=None;g.fw=Mock();g.fw.healthy.return_value=True;g.gate=Mock();g.gate.confirm_denied_processes.return_value={123:{'decision':'DENY'}};g.gatecheck=Mock();g.emit=Mock()
+        with patch('resident.AUTH_EXEC_SETTLE_SECONDS',0.0),patch('resident.protected_processes',return_value={123:'/Applications/X.app'}),patch('resident.stop_protected_apps',return_value={'stableZero':False}),patch('resident.continuous',return_value=100.0),patch('resident.write_lease'),patch('resident.transition'):
+            g.tick()
+        self.assertEqual(g.state['phase'],'BLOCKED')
+        self.assertIsNone(g.cooldown.deadline)
+    def test_align_saved_configuration_preserves_gate_heartbeat(self):
+        g=make_resident(self)
+        g.bundle={'manifest':{'apps':[],'originalConfig':'/tmp/a.yaml','originalHash':'h'},'overlay':{'rules':[]}}
+        g.m=g.bundle['manifest']
+        g.source_validation_cache=Mock()
+        g.emit=Mock()
+        with patch('resident.refresh_bundle',return_value=['apps']),patch('resident.atomic'),patch('resident.write_lease') as wl:
+            g.align_saved_configuration()
+            self.assertIs(g.gate.heartbeat, wl)
+    def test_leak_probe_failure_populates_health_failed_checks(self):
+        g=make_resident(self);g.health.begin()
+        g._record_leak_probe_failure(RuntimeError('uid-dropped leak probe failed'))
+        self.assertEqual(g.health.rows['tcp-leak']['status'],'failed')
+        self.assertEqual(g.health.rows['dns-leak']['status'],'failed')
+        self.assertEqual(g.health.rows['ipv6-leak']['status'],'failed')
+        self.assertEqual(g.health.rows['dns-tcp-leak']['status'],'failed')
+        self.assertIn('uid-dropped leak probe failed',g.health.rows['tcp-leak']['detail'])
+    def test_arm_reprepares_if_app_updates_during_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d); (base/'manifest.json').write_text('{}'); (base/'sleep-ready').touch()
+            g=make_resident(self)
+            g.bundle={'sidecar':{}}
+            g.m={'apps':[{'path':'/Applications/ChatGPT.app','name':'ChatGPT'}],'interface':'en0','tun':'utun4','expectedIP':'1.1.1.1'}
+            g.state={'phase':'PAUSED'}; g.emit=Mock(); g.fw=Mock(); g.gate=Mock(); g.gate.inventory_drifted.return_value=True
+            g.align_saved_configuration=Mock(); g.baseline_unchanged=Mock(); g.follow_current_interface=Mock()
+            g._prepare_runtime_credentials=Mock(); g.start_sidecar_and_overlay=Mock(); g.check_structure=Mock()
+            g._wait_inventory_settle=Mock(); g.verified_exit_samples=Mock(return_value=[{'service':'a','ip':'1.1.1.1','code':0}])
+            g._run_leak_probes=Mock(); g._run_chrome_self_check=Mock(); g.check_power_interlock=Mock()
+            with patch('resident.BASE',base),patch('resident.RUN',base),patch('resident.physical_network',return_value={'interface':'en0'}), \
+                    patch('resident.api',return_value={'tun':{'enable':True,'device':'utun4'}}), \
+                    patch('resident.fence_rules',return_value='f'),patch('resident.stop_protected_apps',return_value={'stableZero':True}), \
+                    patch('resident.close_protected_connections',return_value=[]), \
+                    patch('resident.close_unrouted_service_connections',return_value=[]), \
+                    patch('resident.transition'),patch('resident.write_lease'):
+                g._arm()
+            self.assertEqual(g.gate.prepare.call_count, 2)
+            g._wait_inventory_settle.assert_called_once()
+            g.emit.assert_any_call('APP_UPDATED_ON_STOP_REPREPARED')
+            self.assertEqual(g.health.rows['integrity']['status'], 'passed')
 if __name__=='__main__':unittest.main()

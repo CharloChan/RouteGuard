@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私密回报 / Private Security Advisory
+    url: https://github.com/CharloChan/RouteGuard/security/advisories/new
+    about: 涉及流量泄漏、提权或断网恢复残留等问题，请勿公开提交 Issue，请参阅 SECURITY.md 并通过仓库 Security 标签页私密回报。

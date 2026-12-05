@@ -8,8 +8,11 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / 'daemon'))
+HERE = Path(__file__).resolve().parent
+for _cand in (HERE / 'daemon', HERE.parent / 'daemon', Path('/Library/Application Support/LocalRouteGuard')):
+    if (_cand / 'guardlib.py').is_file():
+        sys.path.insert(0, str(_cand))
+        break
 
 from guardlib import BASE, RUN
 from recovery import recover

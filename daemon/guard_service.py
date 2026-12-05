@@ -55,7 +55,7 @@ class ControlReply(queue.Queue):
 
     def __init__(self):
         super().__init__(1)
-        self.deadline = time.monotonic() + 50
+        self.deadline = time.monotonic() + 120
         self.cancelled = threading.Event()
 
     def expired(self):
@@ -145,13 +145,13 @@ class LeaseBudget:
                 self._until = previous
 
 
-def request(action, timeout=55, **params):
+def request(action, timeout=125, **params):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(timeout)
         sock.connect(str(RUN / 'control.sock'))
         sock.sendall(json.dumps({'action': action, **params}).encode() + b'\n')
         data = b''
-        while b'\n' not in data and len(data) < 1024 * 1024:
+        while b'\n' not in data and len(data) < 4 * 1024 * 1024:
             chunk = sock.recv(65536)
             if not chunk:
                 break
@@ -333,7 +333,13 @@ class Guard:
     def start_sidecar_and_overlay(self):
         """Start the isolated sidecar Mihomo, probe/business gateways, and apply overlay rules."""
         self.close_chain()
-        with open(BASE / 'core.log', 'a') as log:
+        core_log = BASE / 'core.log'
+        rotate_log(core_log)
+        with open(core_log, 'a') as log:
+            try:
+                os.chmod(core_log, 0o600)
+            except OSError:
+                pass
             self.core = subprocess.Popen(
                 [str(BASE / 'mihomo'), '-d', str(BASE / 'sidecar'), '-f', str(BASE / 'sidecar.json')],
                 stdout=log,
@@ -591,7 +597,7 @@ class Guard:
 
             result = ControlReply()
             self.q.put((obj, result))
-            reply = result.get(timeout=50)
+            reply = result.get(timeout=120)
             client.sendall(json.dumps(reply, ensure_ascii=False).encode() + b'\n')
         except Exception:
             try:
@@ -629,5 +635,5 @@ class Guard:
             server_sock.bind(str(path))
             os.chown(path, self.m['uid'], self.m['gid'])
             os.chmod(path, 0o600)
-            server_sock.listen(32)
+            server_sock.listen(128)
             self.accept_controls(server_sock)

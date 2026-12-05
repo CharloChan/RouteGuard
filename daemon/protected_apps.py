@@ -2,6 +2,7 @@
 
 App/CLI scope is validated by the daemon; IPC never accepts arbitrary executable commands.
 """
+import fcntl
 import getpass
 import hashlib
 import os
@@ -13,14 +14,48 @@ from pathlib import Path
 
 from guardlib import cmd
 
+_GENERIC_BUNDLE_LEAVES = frozenset(
+    {
+        'app', 'mac', 'macos', 'osx', 'desktop', 'client', 'helper', 'main',
+        'release', 'beta', 'dev', 'nightly', 'canary', 'gui', 'ui', 'core',
+    }
+)
+
+
+def _canonical_path(path: Path) -> Path:
+    """Resolve symlinks AND return real APFS on-disk casing on macOS (matching proc_pidpath & Mihomo)."""
+    resolved = path.resolve()
+    f_getpath = getattr(fcntl, 'F_GETPATH', None)
+    if f_getpath is None:
+        return resolved
+    flags = os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(str(resolved), flags)
+    except OSError:
+        return resolved
+    try:
+        raw = fcntl.fcntl(fd, f_getpath, b'\x00' * 1024)
+        text = raw.split(b'\x00', 1)[0].decode('utf-8', 'surrogateescape')
+        return Path(text) if text else resolved
+    except OSError:
+        return resolved
+    finally:
+        os.close(fd)
+
 FORBIDDEN_BUNDLES = (
     'com.apple.',
     'com.northpolesec.santa',
     'local.guard.',
+    'local.routeguard',
     'io.github.clash',
     'com.clash',
+    'mihomo.party',
+    'party.mihomo',
+    'org.mihomo-party',
+    'com.follow.clash',
+    'moe.elaina.clash',
 )
-FORBIDDEN_APP_SUBSTRINGS = ('clash', 'santa')
+FORBIDDEN_APP_SUBSTRINGS = ('clash', 'mihomo', 'santa')
 
 FORBIDDEN_CLI_PREFIXES = (
     '/System/',
@@ -32,6 +67,10 @@ FORBIDDEN_CLI_PREFIXES = (
     '/Library/Application Support/clash-verge-service/',
     '/Applications/Santa.app/',
     '/Applications/Clash Verge.app/',
+    '/Applications/Clash Party.app/',
+    '/Applications/Mihomo Party.app/',
+    '/Applications/Clash Nyanpasu.app/',
+    '/Applications/FlClash.app/',
 )
 
 FORBIDDEN_CLI_NAMES = frozenset(
@@ -204,20 +243,58 @@ def _unwrap_native_cli(resolved: Path, cli_name: str):
     return matches_found[0]
 
 
+_VERSION_DIR_RE = re.compile(r'^(?:v?[0-9]+(?:\.[0-9A-Za-z._-]+)*|[0-9a-fA-F]{8,64}|(?:generation|build|rev)-[0-9A-Za-z._-]+)$')
+_SEMVER_DIR_RE = re.compile(r'^v?[0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)*$')
+_VERSION_CONTAINERS = ('versions', 'releases', 'runtime-generations', 'builds', 'revisions')
+
+
 def _cli_match_prefix(resolved: Path) -> str:
-    """Keep versioned CLI/helper layouts (versions/<ver>, releases/<ver>, Cellar/<pkg>/<ver>) protected across updates."""
-    if resolved.parent.name == 'versions' and re.fullmatch(r'[0-9]+(?:\.[0-9A-Za-z._-]+)*', resolved.name):
+    """Keep versioned CLI/helper layouts (versions/<ver-or-hash>, releases/<ver>, runtime-generations/<gen>, Cellar/<pkg>/<ver>) protected across updates."""
+    if (
+        resolved.parent.name == 'versions'
+        and not resolved.parent.parent.name.endswith('.framework')
+        and _VERSION_DIR_RE.fullmatch(resolved.name)
+    ):
         return str(resolved.parent) + '/'
     parts = resolved.parts
-    if 'releases' in parts:
-        idx = parts.index('releases')
-        if len(parts) > idx + 1 and re.match(r'^[0-9]+(?:\.[0-9A-Za-z._-]+)*', parts[idx + 1]):
-            return str(Path(*parts[: idx + 1])) + '/'
+    for container in _VERSION_CONTAINERS:
+        if container in parts:
+            idx = parts.index(container)
+            if (
+                idx > 0
+                and not parts[idx - 1].endswith('.framework')
+                and len(parts) > idx + 1
+                and _VERSION_DIR_RE.fullmatch(parts[idx + 1])
+            ):
+                return str(Path(*parts[: idx + 1])) + '/'
     if 'Cellar' in parts:
         idx = parts.index('Cellar')
         if len(parts) > idx + 2 and parts[idx + 1]:
             return str(Path(*parts[: idx + 2])) + '/'
     return ''
+
+
+def _companion_match_prefix(resolved: Path, data_root: Path) -> str:
+    """Derive a stable update-resilient prefix for a companion binary inside a target's own data root."""
+    res_str = str(resolved)
+    root_prefix = str(data_root).rstrip('/') + '/'
+    cli_pref = _cli_match_prefix(resolved)
+    if cli_pref and cli_pref.startswith(root_prefix):
+        return cli_pref
+    try:
+        rel_parts = resolved.relative_to(data_root).parts
+    except ValueError:
+        rel_parts = ()
+    # Generalize versioned subdirectories inside the target's own data root (e.g. Claude/claude-code/2.1.334/.../claude.app/).
+    for idx in range(1, max(1, len(rel_parts) - 1)):
+        parent_seg = rel_parts[idx - 1]
+        if parent_seg.endswith('.framework') or parent_seg.endswith('.app'):
+            break
+        if _SEMVER_DIR_RE.fullmatch(rel_parts[idx]):
+            return str(data_root.joinpath(*rel_parts[:idx])) + '/'
+    if '.app/Contents/' in res_str:
+        return res_str.split('.app/Contents/', 1)[0] + '.app/Contents/'
+    return cli_pref or res_str
 
 
 _COMPANION_SKIP_DIRS = frozenset(
@@ -310,7 +387,26 @@ def _target_data_roots(name: str, bundle_id: str, home):
     clean_bid = (bundle_id or '').strip()
     if clean_bid and '.' in clean_bid and not clean_bid.startswith('cli:') and '/' not in clean_bid and '..' not in clean_bid:
         add(home / 'Library/Application Support' / clean_bid)
-    return roots_out
+        leaf = clean_bid.rsplit('.', 1)[-1].strip()
+        low_leaf = leaf.lower()
+        if (
+            low_leaf
+            and low_leaf != low_name
+            and low_leaf not in _GENERIC_BUNDLE_LEAVES
+            and re.fullmatch(r'[a-z0-9][a-z0-9._-]{1,63}', low_leaf)
+        ):
+            add(home / ('.' + low_leaf))
+            add(home / '.local/share' / low_leaf)
+            add(home / 'Library/Application Support' / leaf)
+    canonical_out = []
+    canonical_seen = set()
+    for p in roots_out:
+        cp = _canonical_path(p) if p.exists() else p
+        cs = str(cp)
+        if cs not in canonical_seen:
+            canonical_seen.add(cs)
+            canonical_out.append(cp)
+    return canonical_out
 
 
 def _discover_companion_binaries(name: str, bundle_id: str, team_id: str, main_exec: str, home, app_bundle_root: str = ''):
@@ -322,7 +418,7 @@ def _discover_companion_binaries(name: str, bundle_id: str, team_id: str, main_e
     seen_bins = set()
     main_real = str(Path(main_exec).resolve()) if main_exec else ''
 
-    def walk(folder: Path, depth: int):
+    def walk(folder: Path, data_root: Path, depth: int):
         if depth > 7 or len(binaries) >= 24:
             return
         try:
@@ -335,19 +431,17 @@ def _discover_companion_binaries(name: str, bundle_id: str, team_id: str, main_e
             if entry.is_dir():
                 if entry.name.startswith('.') or entry.name.lower() in _COMPANION_SKIP_DIRS:
                     continue
-                walk(entry, depth + 1)
+                walk(entry, data_root, depth + 1)
                 continue
             if not _has_macho_magic(entry):
                 continue
-            resolved = entry.resolve()
+            resolved = _canonical_path(entry)
             res_str = str(resolved)
             if res_str in seen_bins or res_str == main_real:
                 continue
             if app_bundle_root and res_str.startswith(app_bundle_root):
                 continue
             if any(res_str.startswith(pref) for pref in FORBIDDEN_CLI_PREFIXES):
-                continue
-            if resolved.name.lower() in FORBIDDEN_CLI_NAMES:
                 continue
             if not _is_macho_executable(resolved):
                 continue
@@ -356,21 +450,18 @@ def _discover_companion_binaries(name: str, bundle_id: str, team_id: str, main_e
                 if c_team != team_id or c_ident.startswith(FORBIDDEN_BUNDLES):
                     continue
             else:
-                if resolved.name != name:
+                if resolved.name.lower() in FORBIDDEN_CLI_NAMES or resolved.name != name:
                     continue
                 c_team, c_ident = '', ''
             seen_bins.add(res_str)
             binaries.append({'path': resolved, 'teamID': c_team, 'identifier': c_ident})
-            if '.app/Contents/' in res_str:
-                pref = res_str.split('.app/Contents/', 1)[0] + '.app/Contents/'
-            else:
-                pref = _cli_match_prefix(resolved) or res_str
+            pref = _companion_match_prefix(resolved, data_root)
             if pref not in prefixes:
                 prefixes.append(pref)
 
     for root in _target_data_roots(name, bundle_id, home):
         if root.is_dir() and not root.is_symlink():
-            walk(root, 0)
+            walk(root, root, 0)
     return binaries, sorted(prefixes)
 
 
@@ -389,15 +480,13 @@ def unmatched_companion_process(path: str, m) -> bool:
         if not any(path.startswith(str(r) + '/') for r in data_roots):
             continue
         p = Path(path)
-        if p.name.lower() in FORBIDDEN_CLI_NAMES:
-            continue
         if any(path.startswith(pref) for pref in FORBIDDEN_CLI_PREFIXES):
             continue
         if team_id:
             c_team, c_ident = _cached_codesign_identity(p)
             if c_team == team_id and not c_ident.startswith(FORBIDDEN_BUNDLES):
                 return True
-        elif p.name == name:
+        elif p.name.lower() not in FORBIDDEN_CLI_NAMES and p.name == name:
             return True
     return False
 
@@ -677,11 +766,24 @@ def inspect_app(path, m, include_companions=True):
     main = layout['exec_dir'] / ex
     if not main.is_file() or not str(main.resolve()).startswith(str(p) + '/'):
         raise ValueError('应用主程序越界')
-    detail = cmd(['/usr/bin/codesign', '-dv', '--verbose=4', str(main)], timeout=5).stderr
+    if not _is_macho_executable(main.resolve()):
+        raise ValueError('仅支持原生 Mach-O 独立应用')
+    detail = cmd(['/usr/bin/codesign', '-dv', '--verbose=4', str(main)], timeout=5, check=False).stderr
     fields = dict(x.split('=', 1) for x in detail.splitlines() if '=' in x)
-    team = fields.get('TeamIdentifier', '')
-    if not re.fullmatch(r'[A-Z0-9]{10}', team) or fields.get('Identifier') != bid:
-        raise ValueError('只支持具备明确开发者签名的独立应用')
+    raw_team = fields.get('TeamIdentifier', '')
+    ident = fields.get('Identifier', '')
+    if ident.startswith(FORBIDDEN_BUNDLES):
+        raise ValueError('系统、代理和保护组件不能加入退出名单')
+    if re.fullmatch(r'[A-Z0-9]{10}', raw_team) and ident == bid:
+        team = raw_team
+    else:
+        # Self-signed / ad-hoc / re-signed standalone .app: verify local signature integrity if present
+        # and lock every executable strictly by exact BINARY SHA-256 in Santa (same hash-lock model as CLIs).
+        if fields.get('Format') or fields.get('Signature'):
+            verify = cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(main)], timeout=10, check=False)
+            if verify.returncode != 0:
+                raise ValueError('应用主程序签名校验失败，暂不支持')
+        team = ''
     display_name = str(info.get('CFBundleDisplayName') or info.get('CFBundleName') or p.stem)[:100]
     extra_prefixes = []
     if include_companions:
@@ -939,7 +1041,9 @@ def _append_companion_inventory(item_info, m, result, seen):
                     'path': str(resolved),
                     'signingID': c_team + ':' + c_ident,
                     'sha256': sha256_file(resolved),
-                    'scopedSigningID': True,
+                    # For generic runtime names (e.g. a private vendor-signed `node`), lock strictly
+                    # by exact BINARY SHA-256 rather than a broad TeamID:node SIGNINGID rule.
+                    'scopedSigningID': resolved.name.lower() not in FORBIDDEN_CLI_NAMES,
                 }
             )
         else:
@@ -996,25 +1100,41 @@ def inventory(m=None):
             if not _is_macho_executable(resolved):
                 continue
             # Verify executable code signatures; bundle resource/Finder metadata is not an execution identity.
-            cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
-            fields = dict(
-                x.split('=', 1)
-                for x in cmd(['/usr/bin/codesign', '-dv', '--verbose=4', str(resolved)], timeout=5).stderr.splitlines()
-                if '=' in x
-            )
-            if fields.get('TeamIdentifier') != item_info['teamID']:
-                raise RuntimeError('应用包含其他签名方的可执行组件，暂不支持')
-            sid = fields.get('Identifier', '')
-            if not sid:
-                raise RuntimeError('缺少可执行组件签名标识')
-            result.append(
-                {
-                    'path': str(resolved),
-                    'signingID': item_info['teamID'] + ':' + sid,
-                    'sha256': sha256_file(resolved),
-                    'scopedSigningID': sid == item_info['bundleID'] or sid.startswith(item_info['bundleID'] + '.'),
-                }
-            )
+            if item_info['teamID']:
+                cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
+                fields = dict(
+                    x.split('=', 1)
+                    for x in cmd(['/usr/bin/codesign', '-dv', '--verbose=4', str(resolved)], timeout=5).stderr.splitlines()
+                    if '=' in x
+                )
+                if fields.get('TeamIdentifier') != item_info['teamID']:
+                    raise RuntimeError('应用包含其他签名方的可执行组件，暂不支持')
+                sid = fields.get('Identifier', '')
+                if not sid:
+                    raise RuntimeError('缺少可执行组件签名标识')
+                result.append(
+                    {
+                        'path': str(resolved),
+                        'signingID': item_info['teamID'] + ':' + sid,
+                        'sha256': sha256_file(resolved),
+                        'scopedSigningID': sid == item_info['bundleID'] or sid.startswith(item_info['bundleID'] + '.'),
+                    }
+                )
+            else:
+                detail = cmd(['/usr/bin/codesign', '-dv', '--verbose=4', str(resolved)], timeout=5, check=False).stderr
+                fields = dict(x.split('=', 1) for x in detail.splitlines() if '=' in x)
+                if fields.get('Identifier', '').startswith(FORBIDDEN_BUNDLES):
+                    raise RuntimeError('系统、代理和保护组件不能加入退出名单')
+                if fields.get('Format') or fields.get('Signature'):
+                    cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
+                result.append(
+                    {
+                        'path': str(resolved),
+                        'signingID': '',
+                        'sha256': sha256_file(resolved),
+                        'scopedSigningID': False,
+                    }
+                )
         if not any(x['path'] == item_info['executable'] for x in result):
             raise RuntimeError('找不到应用主程序')
         _append_companion_inventory(item_info, m, result, seen)

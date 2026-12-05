@@ -4,4 +4,4 @@ __pycache__/
 dist/
 *.tmp
 *.log
-會話紀錄.txt
+*.local.txt

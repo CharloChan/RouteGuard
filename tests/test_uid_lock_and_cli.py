@@ -251,6 +251,23 @@ class NativeCliProtectionTests(unittest.TestCase):
                 ):
                     self.assertTrue(r.wake_ready())
 
+    def test_canonical_path_fixes_apfs_casing_and_bundle_id_leaf_data_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real_dir = root / 'Application Support' / 'Claude' / 'vm'
+            real_dir.mkdir(parents=True)
+            real_file = real_dir / 'DaemonBin'
+            real_file.write_bytes(b'ok')
+            wrong_case = root / 'Application Support' / 'claude' / 'vm' / 'daemonbin'
+            if wrong_case.exists():
+                canon = protected_apps._canonical_path(wrong_case)
+                self.assertEqual(canon, real_file)
+
+            home = root / 'home'
+            (home / '.codex').mkdir(parents=True)
+            roots = protected_apps._target_data_roots('ChatGPT', 'com.openai.codex', home)
+            self.assertIn(home / '.codex', roots)
+
 
 class CoreProcessWatcherTests(unittest.TestCase):
     def test_kqueue_watcher_detects_process_exit_immediately(self):

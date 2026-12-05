@@ -658,7 +658,8 @@ def run_isolated_chrome_probe(
             if proc.poll() is not None:
                 raise BrowserInconclusive('browser', f'独立 Chrome 诊断进程提前退出（code={proc.returncode}）')
             if os.path.isfile(port_file):
-                lines = open(port_file, 'r', encoding='utf-8').read().splitlines()
+                with open(port_file, 'r', encoding='utf-8') as f:
+                    lines = f.read().splitlines()
                 if lines and lines[0].strip().isdigit():
                     devtools_port = int(lines[0].strip())
                     break

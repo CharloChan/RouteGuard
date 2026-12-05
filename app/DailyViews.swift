@@ -20,7 +20,8 @@ struct ApplicationsView: View {
                             apps: apps,
                             exitGeo: live.exitGeo,
                             guarded: live.phase == "GUARDED",
-                            hoveredAppName: apps.first(where: { $0.id == hoveredAppID })?.name
+                            hoveredAppName: apps.first(where: { $0.id == hoveredAppID })?.name,
+                            proxyName: live.activeProxyName
                         )
                     }
 
@@ -72,7 +73,7 @@ struct ApplicationsView: View {
                             ContentUnavailableView(
                                 "尚未添加受保护目标",
                                 systemImage: "app.badge",
-                                description: Text("点击右上角「添加」选择签名桌面应用或原生 CLI（如 claude、codex）")
+                                description: Text("可添加桌面应用或原生 CLI")
                             )
                             .frame(maxWidth: .infinity)
                         }
@@ -140,7 +141,7 @@ struct ApplicationsView: View {
                 }
                 .padding(14)
             }
-            .scrollTopFade(8)
+            .scrollVerticalFade(top: 8, bottom: 18)
 
             ConfigurationBar(live: live)
         }
@@ -170,6 +171,7 @@ private struct TargetRowView: View {
     let item: ProtectedApplication
     @GuardViewState private var showCompanions = false
     @GuardViewState private var showAllDomains = false
+    @GuardViewState private var confirmClearDomains = false
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
 
@@ -191,11 +193,19 @@ private struct TargetRowView: View {
                             .lineLimit(1)
                         if item.isCLI {
                             Text("CLI")
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(Color.primary.opacity(0.07), in: Capsule())
+                        } else if item.isHashLockedApp {
+                            Text("自签名")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                                .help("无 Apple 开发者团队签名，已按全部执行文件 SHA-256 精确锁定")
                         }
                         if item.companionCount > 0 {
                             Button {
@@ -250,28 +260,101 @@ private struct TargetRowView: View {
                 }
             }
             let automatic = live.automaticDomains(for: item)
+            let declared = item.declaredDomains ?? []
+            let learned = live.learnedDomains(for: item)
+            let canManageLearned = live.phase == "PAUSED" && !live.editingLocked
             if !automatic.isEmpty {
-                Button {
-                    withAnimation(motion ? GuardTokens.snappy : nil) { showAllDomains.toggle() }
-                } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text("自动：" + automatic.joined(separator: "、"))
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(showAllDomains ? nil : 1)
-                            .truncationMode(.tail)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: showAllDomains)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .rotationEffect(.degrees(showAllDomains ? 180 : 0))
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        withAnimation(motion ? GuardTokens.snappy : nil) { showAllDomains.toggle() }
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("自动：" + automatic.joined(separator: "、"))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .multilineTextAlignment(.leading)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .rotationEffect(.degrees(showAllDomains ? 180 : 0))
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .help("来自应用签名与系统代理组件实际连接，仅本应用使用；新学到的域名在下次启用时生效")
+                    .accessibilityLabel(showAllDomains ? "收起自动域名" : "展开全部 \(automatic.count) 个自动域名")
+
+                    if showAllDomains {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if !declared.isEmpty {
+                                Text("签名：" + declared.joined(separator: "、"))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            if !learned.isEmpty {
+                                HStack(spacing: 6) {
+                                    Text("已学（\(learned.count)）")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.tertiary)
+                                    Spacer(minLength: 4)
+                                    if canManageLearned {
+                                        if confirmClearDomains {
+                                            Button("取消") {
+                                                withAnimation(motion ? GuardTokens.tap : nil) { confirmClearDomains = false }
+                                            }
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .buttonStyle(.plain)
+                                            Button("确认清空") {
+                                                confirmClearDomains = false
+                                                live.clearLearnedDomains(app: item.path)
+                                            }
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(theme.danger)
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            Button("清空已学域名") {
+                                                withAnimation(motion ? GuardTokens.tap : nil) { confirmClearDomains = true }
+                                            }
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.orange)
+                                            .buttonStyle(.plain)
+                                            .help("清空此应用已学到的系统组件域名")
+                                        }
+                                    }
+                                }
+                                ForEach(learned, id: \.self) { host in
+                                    HStack(spacing: 5) {
+                                        Text(host)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                        Spacer(minLength: 4)
+                                        if canManageLearned {
+                                            Button {
+                                                live.removeLearnedDomain(app: item.path, host: host)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("移除已学域名 \(host)")
+                                            .help("移除已学域名 " + host)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("来自应用签名与实际连接，仅本应用使用；新学到的网域在下次启用时生效")
-                .accessibilityLabel(showAllDomains ? "收起自动网域" : "展开全部 \(automatic.count) 个自动网域")
                 .padding(.leading, 43)
             }
             if showCompanions, let extras = item.extraPrefixes, !extras.isEmpty {
@@ -310,7 +393,6 @@ struct ApplicationChooser: View {
     @GuardViewState private var filterKind = "all"
     @GuardViewState private var selection = Set<String>()
     @GuardViewState private var showExcluded = false
-    @GuardViewState private var hoveredPath: String? = nil
     @FocusState private var searchFocused: Bool
 
     var maxApps: Int { live.snapshot?.capabilities?.maxApplications ?? 16 }
@@ -433,7 +515,7 @@ struct ApplicationChooser: View {
                 .padding(.top, 4)
                 .padding(.bottom, 14)
             }
-            .scrollTopFade(8)
+            .scrollVerticalFade(top: 8, bottom: 16)
 
             HairlineDivider()
 
@@ -471,56 +553,12 @@ struct ApplicationChooser: View {
         let supported = live.supports(app)
         let isOn = selection.contains(app.path)
         let atLimit = !isOn && selection.count >= maxApps
-        let disabled = !supported || atLimit
-        let isHovered = hoveredPath == app.path
-
-        HStack(spacing: 11) {
-            AppGlyph(path: app.path, size: 28, isCLI: app.isCLI, name: app.name)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(app.name)
-                        .font(.callout.weight(isOn ? .semibold : .regular))
-                        .foregroundStyle(supported ? .primary : .secondary)
-                        .lineLimit(1)
-                    if app.isCLI {
-                        Text("CLI")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
-                    }
-                }
-                if !supported {
-                    Text(app.reason ?? "当前不能加入保护")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if app.isCLI {
-                    Text(app.path)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            Spacer(minLength: 8)
-            TealCheckCircle(checked: isOn, disabled: disabled)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6.5)
-        .background(
-            isOn ? theme.accent.opacity(0.11) : (isHovered && !disabled ? Color.primary.opacity(0.05) : Color.clear),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(isOn ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 0.75)
-        )
-        .contentShape(Rectangle())
-        .onHover { inside in hoveredPath = inside ? app.path : (hoveredPath == app.path ? nil : hoveredPath) }
-        .onTapGesture {
-            guard !disabled else { return }
+        AppChooserRowButton(
+            app: app,
+            supported: supported,
+            isOn: isOn,
+            atLimit: atLimit
+        ) {
             let nextOn = !isOn
             GuardHaptics.levelChange()
             GuardSoundEngine.toggle(on: nextOn)
@@ -528,6 +566,95 @@ struct ApplicationChooser: View {
                 if isOn { selection.remove(app.path) } else { selection.insert(app.path) }
             }
         }
+    }
+}
+
+/// Isolated accessible Button row for ApplicationChooser (eliminates root hover redraw storms & enables Tab focus).
+private struct AppChooserRowButton: View {
+    let app: ProtectedApplication
+    let supported: Bool
+    let isOn: Bool
+    let atLimit: Bool
+    let onToggle: () -> Void
+
+    @Environment(\.flightDeckTheme) private var theme
+    @Environment(\.guardMotion) private var motion
+    @GuardViewState private var isHovered = false
+
+    private var disabled: Bool { !supported || atLimit }
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 11) {
+                AppGlyph(path: app.path, size: 28, isCLI: app.isCLI, name: app.name)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(app.name)
+                            .font(.callout.weight(isOn ? .semibold : .regular))
+                            .foregroundStyle(supported ? .primary : .secondary)
+                            .lineLimit(1)
+                        if app.isCLI {
+                            Text("CLI")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                        } else if supported && app.isHashLockedApp {
+                            Text("自签名")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.07), in: Capsule())
+                        }
+                    }
+                    if !supported {
+                        Text(app.reason ?? "当前不能加入保护")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if app.isCLI {
+                        Text(app.path)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if app.isHashLockedApp {
+                        Text("按哈希锁定（更新后需重新核验）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if supported {
+                    TealCheckCircle(checked: isOn, disabled: atLimit)
+                } else {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 18, height: 18)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .background(
+                isOn ? theme.accent.opacity(0.11) : (isHovered && !disabled ? Color.primary.opacity(0.05) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(isOn ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 0.75)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { inside in
+            withAnimation(motion ? GuardTokens.tap : nil) { isHovered = inside }
+        }
+        .accessibilityLabel("\(app.name)\(isOn ? "，已选中" : (supported ? "，未选中" : "，不可选"))")
     }
 }
 
@@ -544,13 +671,25 @@ struct ChecksPanel: View {
         live.operation == "recheck" || ["CHECKING", "BROWSER_CHECKING", "WAKE_CHECKING", "WAKE_BROWSER_CHECKING"].contains(live.phase)
     }
 
+    private static let fallbackCheckTitles: [String: String] = [
+        "network": "本机物理网络", "main-core": "代理客户端响应", "core": "固定链路核心",
+        "tun": "TUN 与系统路由", "chain": "前置 → 落地绑定", "exit": "最终出口 IP",
+        "dns": "线路 DNS 解析", "firewall": "防火墙隔离", "app-route": "应用优先路由",
+        "lan-proxy": "局域网代理封堵", "udp": "应用 UDP 防护", "ipv6-policy": "IPv6 策略锁定",
+        "tcp-leak": "直连 TCP 探针", "dns-leak": "直连 DNS 探针", "ipv6-leak": "直连 IPv6 探针",
+        "dns-tcp-leak": "TCP DNS 泄露探针", "launch": "启动拦截组件", "launch-proof": "拦截实测验证",
+        "integrity": "应用签名完整性", "privacy": "浏览器隐私策略", "browser": "独立 Chrome 出口",
+        "browser-dns": "浏览器 DNS 校验", "webrtc": "WebRTC 防泄露", "power": "后台与睡眠保护",
+        "configuration": "配置基线一致",
+    ]
+
     private var matrixCells: [TelemetryMatrixCell] {
         var result: [TelemetryMatrixCell] = []
         for (gIdx, group) in CheckGroup.all.enumerated() {
             let groupChecks = live.healthChecks.filter { group.ids.contains($0.id) }
             if groupChecks.isEmpty {
                 for id in group.ids {
-                    result.append(TelemetryMatrixCell(id: id, label: id, groupTitle: group.title, groupShortTitle: group.shortTitle, groupIndex: gIdx, passed: nil))
+                    result.append(TelemetryMatrixCell(id: id, label: Self.fallbackCheckTitles[id] ?? id, groupTitle: group.title, groupShortTitle: group.shortTitle, groupIndex: gIdx, passed: nil))
                 }
             } else {
                 for check in groupChecks {
@@ -630,10 +769,6 @@ struct ChecksPanel: View {
                                     Text("链路端点与自检详情")
                                         .font(.caption.weight(.medium))
                                         .foregroundStyle(.secondary)
-                                    Image(systemName: "questionmark.circle")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.tertiary)
-                                        .help("服务器地址不等于公网出口；自检使用独立临时 Chromium，不改动日常浏览器")
                                     Spacer()
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 10, weight: .semibold))
@@ -645,6 +780,7 @@ struct ChecksPanel: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .help("服务器地址不等于公网出口；自检使用独立临时 Chromium，不改动日常浏览器")
 
                             if showEndpoints {
                                 VStack(spacing: 7) {

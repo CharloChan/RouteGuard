@@ -8,6 +8,7 @@ Clash connections by local address, so the resident can require (and learn) the 
 """
 import ctypes
 import re
+import subprocess
 
 from guardlib import cmd, processes
 from protected_apps import owning_app
@@ -57,7 +58,10 @@ def socket_owners(delegates):
     if not delegates:
         return {}
     pids = ','.join(str(int(p)) for p in sorted(delegates))
-    out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=5, check=False).stdout
+    try:
+        out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=5, check=False).stdout
+    except subprocess.TimeoutExpired:
+        out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=8, check=False).stdout
     owners = {}
     current = None
     for line in out.splitlines():

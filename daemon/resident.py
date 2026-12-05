@@ -63,14 +63,21 @@ from guardlib import (
 )
 from health import CheckFailure, Health, describe
 from ipv4_gateway import DEFAULT_MAX_CONNECTIONS, Gateway
-from launch_gate import LaunchGate
+from launch_gate import LaunchGate, LaunchGateInventoryDrift
 from leak_checks import probes
 from lifecycle import ALLOWED_COOLDOWN_SECONDS, COOLDOWN_SECONDS, Cooldown
 from network_watch import CoreProcessWatcher, NetworkWatcher
+from proxy_clients import (
+    active_client_summary,
+    client_display_name,
+    detect_active_core_path,
+    discover_clients,
+    resolve_selection,
+)
 from redact import redact_data
 from self_profile import SelfProfile
 
-BACKEND_REVISION = 49
+BACKEND_REVISION = 50
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 1.5
 STATUS_CACHE_INTERVAL = 1.0
@@ -89,6 +96,10 @@ LEAK_PROBE_INTERVAL = 30.0
 # Learning reads Clash's connection list while paused (normal use) and while guarded.
 DOMAIN_LEARN_INTERVAL = 10.0
 SECURITY_CHECK_INTERVAL = 10.0
+LOCKED_SECURITY_CHECK_INTERVAL = 5.0
+# Wait briefly after PF BLOCK so Santa can finish hashing large binaries (~200-400 ms) in AUTH_EXEC
+# before stop_protected_apps() sends SIGTERM.
+AUTH_EXEC_SETTLE_SECONDS = 1.0
 # configd notifies network changes immediately; this poll only backs up a missed notification.
 NETWORK_POLL_ACTIVE_INTERVAL = 15.0
 NETWORK_POLL_FALLBACK_INTERVAL = 3.0
@@ -469,6 +480,7 @@ class Resident(Guard):
             'lastFault': self.health.fault,
             'frontEndpoint': f"{self.m['frontIP']}:{self.m['frontPort']}" if self.m.get('frontIP') else None,
             'landingEndpoint': self.m.get('landingIP'),
+            'proxyClient': active_client_summary(self.m),
             'recovery': self.recovery_status(),
             'holdKind': self.state.get('holdKind'),
             'startBlocked': self.state.get('startBlocked') if self.state['phase'] == 'PAUSED' else None,
@@ -518,12 +530,65 @@ class Resident(Guard):
             self.emit('LEAK_PROBE_REVERIFIED', error=self.state['leaks']['reverified'])
         self.health.leaks(self.state['leaks'])
 
+    def _record_leak_probe_failure(self, error):
+        reason = describe(error)
+        if self.health:
+            for key in ('tcp-leak', 'dns-leak', 'ipv6-leak', 'dns-tcp-leak'):
+                self.health.record(key, 'failed', reason)
+        return CheckFailure('tcp-leak', reason)
+
+    def _run_leak_probes(self, escape_reason):
+        try:
+            result = probes(self.m)
+        except Exception as exc:
+            raise self._record_leak_probe_failure(exc) from exc
+        self.state['leaks'] = result
+        self.observed_leaks()
+        if not result['ok']:
+            failed_key = next(
+                (
+                    key
+                    for key, field in (
+                        ('tcp-leak', 'physicalTCPBlocked'),
+                        ('dns-leak', 'physicalDNSBlocked'),
+                        ('ipv6-leak', 'physicalIPv6Blocked'),
+                    )
+                    if result.get(field) is not True
+                ),
+                'dns-tcp-leak',
+            )
+            raise CheckFailure(failed_key, escape_reason)
+        return result
+
     def gatecheck(self, blocked, proof=True):
         self.checked('launch', lambda: self.gate.verify(blocked, proof=proof), '启动拦截组件与规则已核对')
         self.state['strictLaunchGateAvailable'] = True
         self.state['launchProof'] = self.gate.lastEvidence
         if proof and self.state['launchProof'] and self.health:
             self.health.record('launch-proof', detail='执行拒绝事件已核验（允许使用 15 秒内证据）')
+
+    def _prepare_and_record_gate(self, detail='启动拦截组件与规则已核对'):
+        self.checked('launch', self.gate.prepare, detail)
+        self.state['strictLaunchGateAvailable'] = True
+        self.state['launchProof'] = self.gate.lastEvidence
+        if self.health:
+            self.health.record('integrity', detail='应用可执行文件与签名基线已核验')
+            if self.state['launchProof']:
+                self.health.record('launch-proof', detail='执行拒绝事件已核验（允许使用 15 秒内证据）')
+
+    def _wait_inventory_settle(self, max_wait=2.0):
+        """Wait briefly for an on-quit bundle replacement (e.g. Sparkle update) to finish swapping."""
+        from protected_apps import inventory_stat_signature
+
+        deadline = time.monotonic() + max_wait
+        prev = None
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            write_lease()
+            cur = inventory_stat_signature(self.m, [])
+            if cur is not None and cur == prev:
+                return
+            prev = cur
 
     def freeze(self):
         for _ in range(3):
@@ -638,7 +703,7 @@ class Resident(Guard):
         self.check_structure(force=True)
         with transition():
             self.check_power_interlock()
-            self.gate.allow_apps()
+            self.checked('launch', self.gate.allow_apps, '启动拦截组件与规则已核对')
             self.startup_browser_verified = True
             self._transient_frozen = False
             self.state.update(phase='GUARDED', reason=None, guardedSince=time.time())
@@ -646,6 +711,7 @@ class Resident(Guard):
             if wake:
                 self.thaw()
         self.network_watcher.start(self.m['interface'])
+        self.core_watcher.target_path = detect_active_core_path(self.m)
         self.core_watcher.start()
         self._sync_keep_awake()
         self.emit('WAKE_RECHECK_PASSED' if wake else 'ALL_CHECKS_PASSED')
@@ -694,6 +760,17 @@ class Resident(Guard):
         try:
             self.gate.block()
             self.state['strictLaunchGateAvailable'] = True
+            self.state.pop('gateError', None)
+        except LaunchGateInventoryDrift:
+            # Protected app updated on disk (e.g. Sparkle on-quit update). Re-verify TeamID/codesign
+            # and lock the new binaries alongside the old rules so cooldown can restore ordinary network.
+            try:
+                self.gate.prepare()
+                self.state['strictLaunchGateAvailable'] = True
+                self.state.pop('gateError', None)
+                self.emit('APP_UPDATED_ON_STOP_REPREPARED')
+            except Exception as exc:
+                self.state.update(strictLaunchGateAvailable=False, gateError=str(exc))
         except Exception as exc:
             self.state.update(strictLaunchGateAvailable=False, gateError=str(exc))
 
@@ -796,13 +873,14 @@ class Resident(Guard):
             self.checked('firewall', lambda: self.fw.prepare_network(self.m['interface']), '本地 DHCP 地址维护规则已准备')
         self.connectivity.invalidate()
         self.state.update(phase='CHECKING', networkRestored=False, networkReleased=False, reason='启动前检查')
+        self.publish_status_cache()
 
         try:
             # Lock protected targets via Santa and confirm stableZero BEFORE loading PF fence_rules
             # once — avoiding a TUN-less BLOCK window and double `pfctl -F states` that stutters
             # non-protected remote desktop sessions (e.g. UURemote).
-            self.gate.prepare()
-            self.gatecheck(True)
+            # prepare() already invokes block() -> verify(True); no redundant second full hash pass.
+            self._prepare_and_record_gate()
             self.startup_browser_verified = False
             self.browser_evidence_valid = False
             self._transient_frozen = False
@@ -813,6 +891,13 @@ class Resident(Guard):
             self.state['apps'] = apps
             if not apps.get('stableZero'):
                 raise RuntimeError('受保护应用进程未稳定退出')
+            # Sparkle/Squirrel updaters often replace the .app bundle right when SIGTERM arrives.
+            # Catch and re-lock the updated same-TeamID binaries before bringing up the fence so
+            # allow_apps() never trips on stale hashes.
+            if self.gate.inventory_drifted() is True:
+                self._wait_inventory_settle()
+                self._prepare_and_record_gate('应用退出时更新，已重新核验并锁定新版程序')
+                self.emit('APP_UPDATED_ON_STOP_REPREPARED')
             self.state['oldProtectedConnectionsClosed'] = len(close_protected_connections(self.m))
             (RUN / 'sleep-trip').unlink(missing_ok=True)
             (RUN / 'wake-at').unlink(missing_ok=True)
@@ -829,10 +914,7 @@ class Resident(Guard):
             self.check_structure(force=True)
             self.verified_exit_samples('启用检查')
 
-            self.state['leaks'] = probes(self.m)
-            self.observed_leaks()
-            if not self.state['leaks']['ok']:
-                raise RuntimeError('physical egress canary escaped')
+            self._run_leak_probes('physical egress canary escaped')
 
             self.health.record('privacy', detail='独立隔离 Chrome 实例未改动日常浏览器策略')
             self._run_chrome_self_check(wake=False)
@@ -861,6 +943,7 @@ class Resident(Guard):
             atomic(BASE / 'configuration.json', self.bundle)
             self.m = self.bundle['manifest']
             self.gate = LaunchGate(self.m)
+            self.gate.heartbeat = write_lease
         if 'baseline' in changes:
             self.emit('CONFIGURATION_REBASED', rules=len(self.bundle['overlay'].get('rules', [])))
         if 'apps' in changes:
@@ -874,7 +957,12 @@ class Resident(Guard):
         """While paused: align with the current Clash config ahead of the start, so the app can say
         before the user presses start whether it will succeed. Apps are refreshed at the start."""
         try:
-            if hashlib.sha256(Path(self.m['originalConfig']).read_bytes()).hexdigest() != self.m['originalHash']:
+            need_align = hashlib.sha256(Path(self.m['originalConfig']).read_bytes()).hexdigest() != self.m['originalHash']
+            if not need_align and self.learner is not None:
+                expected_domains = self.learner.exclusive_map(self.m)
+                if any(list(a.get('learnedDomains') or []) != expected_domains.get(a.get('path'), []) for a in self.m.get('apps', [])):
+                    need_align = True
+            if need_align:
                 self.align_saved_configuration()
             self.baseline_unchanged()
         except (ValueError, OSError) as error:
@@ -1259,6 +1347,8 @@ class Resident(Guard):
         close_protected_connections(self.m)
         # A DoH connection kept alive across sleep or a network change only times out; the cache stays.
         self.gateway.resolve.close()
+        if self.business_gateway:
+            self.business_gateway.resolve.close()
         with transition():
             (RUN / 'sleep-trip').unlink(missing_ok=True)
             (RUN / 'wake-at').unlink(missing_ok=True)
@@ -1267,10 +1357,7 @@ class Resident(Guard):
         self.check_structure(force=True)
         self.verified_exit_samples('唤醒复检')
         write_lease()
-        self.state['leaks'] = probes(self.m)
-        self.observed_leaks()
-        if not self.state['leaks']['ok']:
-            raise RuntimeError('wake leak canary escaped')
+        self._run_leak_probes('wake leak canary escaped')
         if network_changed or not self.browser_evidence_valid:
             self.health.record('privacy', detail='独立隔离 Chrome 实例未改动日常浏览器策略')
             self._run_chrome_self_check(wake=True)
@@ -1437,6 +1524,89 @@ class Resident(Guard):
             self.delete_preset(obj['id'])
             self.emit('PRESET_DELETED', id=obj['id'])
             return self.status()
+        if name == 'domain-remove':
+            if set(obj) != {'action', 'app', 'host'} or not isinstance(obj['app'], str) or not isinstance(obj['host'], str):
+                raise ValueError('unexpected request parameters')
+            if self.state['phase'] != 'PAUSED':
+                raise RuntimeError('请先暂停保护，再管理已学网域')
+            if self.learner:
+                self.learner.remove(obj['app'], obj['host'])
+                self.align_saved_configuration()
+            self.emit('DOMAIN_REMOVED', app=obj['app'], host=obj['host'])
+            return self.status()
+        if name == 'domain-clear':
+            if set(obj) - {'action', 'app'} or (obj.get('app') is not None and not isinstance(obj.get('app'), str)):
+                raise ValueError('unexpected request parameters')
+            if self.state['phase'] != 'PAUSED':
+                raise RuntimeError('请先暂停保护，再管理已学网域')
+            app_path = obj.get('app')
+            if self.learner:
+                self.learner.clear(app_path)
+                self.align_saved_configuration()
+            self.emit('DOMAINS_CLEARED', app=app_path)
+            return self.status()
+        if name == 'proxy-clients':
+            if set(obj) != {'action'}:
+                raise ValueError('unexpected request parameters')
+            return {'clients': discover_clients(self.m), 'current': active_client_summary(self.m)}
+        if name == 'proxy-select':
+            allowed_keys = {'action', 'clientID', 'controller', 'originalConfig', 'secret', 'corePath'}
+            if set(obj) - allowed_keys or not isinstance(obj.get('clientID'), str):
+                raise ValueError('unexpected request parameters')
+            if self.state['phase'] != 'PAUSED':
+                raise RuntimeError('请先暂停保护，再切换对接的代理核心')
+            if self.config_job:
+                raise RuntimeError('配置检查进行中，请等待或取消')
+            resolved = resolve_selection(self.m, obj)
+            self.candidate = None
+            self.config_generation += 1
+            self.config_error = None
+            for k in ('proxyClient', 'controller', 'originalConfig', 'originalHash', 'tun'):
+                self.m[k] = resolved[k]
+            if resolved.get('controllerSecret'):
+                self.m['controllerSecret'] = resolved['controllerSecret']
+            else:
+                self.m.pop('controllerSecret', None)
+            if resolved.get('proxyCorePath'):
+                self.m['proxyCorePath'] = resolved['proxyCorePath']
+            else:
+                self.m.pop('proxyCorePath', None)
+            self.core_watcher.target_path = detect_active_core_path(self.m)
+            # Rebase existing saved bundle onto the newly selected proxy client's config if its nodes
+            # still exist; otherwise keep the user's protected apps and clear only stale route nodes.
+            if self.bundle:
+                bm = self.bundle['manifest']
+                for k in ('proxyClient', 'controller', 'originalConfig', 'originalHash', 'tun'):
+                    bm[k] = self.m[k]
+                if 'controllerSecret' in self.m:
+                    bm['controllerSecret'] = self.m['controllerSecret']
+                else:
+                    bm.pop('controllerSecret', None)
+                if 'proxyCorePath' in self.m:
+                    bm['proxyCorePath'] = self.m['proxyCorePath']
+                else:
+                    bm.pop('proxyCorePath', None)
+                try:
+                    self.align_saved_configuration()
+                except ValueError:
+                    self.bundle = None
+                    for stale in ('frontNodeID', 'landingNodeID', 'frontIP', 'frontPort', 'frontTransport',
+                                  'landingIP', 'expectedIP', 'expectedChain', 'sourceHashes', 'configurationRevision'):
+                        self.m.pop(stale, None)
+                    (BASE / 'configuration.json').unlink(missing_ok=True)
+                    atomic(BASE / 'manifest.json', self.m)
+                else:
+                    atomic(BASE / 'manifest.json', self.m)
+            else:
+                atomic(BASE / 'manifest.json', self.m)
+            self.state['startBlocked'] = None
+            self.emit(
+                'PROXY_CLIENT_UPDATED',
+                proxyClient=resolved['proxyClient'],
+                name=client_display_name(resolved['proxyClient']),
+                tun=resolved['tun'],
+            )
+            return self.status()
         if name == 'fault-history':
             if set(obj) != {'action'}:
                 raise ValueError('unexpected request parameters')
@@ -1484,7 +1654,7 @@ class Resident(Guard):
                 api(self.m, '/configs', 'PATCH', {'tun': {'enable': False}})
                 self.emit('INJECTED_TUN_DISABLE')
             elif name == 'fault-main-core':
-                allowed = '/Library/Application Support/clash-verge-service/cores/verge-mihomo'
+                allowed = detect_active_core_path(self.m)
                 pids = [p for p, x in processes().items() if x == allowed]
                 if len(pids) != 1:
                     raise RuntimeError('unique production core not found')
@@ -1497,30 +1667,34 @@ class Resident(Guard):
     def _manual_recheck(self):
         self.check_structure(force=True)
         self.verified_exit_samples('手动复检')
-        self.state['leaks'] = probes(self.m)
-        self.observed_leaks()
-        if not self.state['leaks']['ok']:
-            raise RuntimeError('物理出口泄漏探针发现放行')
+        self._run_leak_probes('物理出口泄漏探针发现放行')
 
     def handle_locked_launch(self, ordinary=False):
         entries = protected_processes(self.m)
         if not entries:
             return False
         since = time.time()
-        with transition():
-            self.fw.load(BLOCK)
-        apps = stop_protected_apps(self.m)
-        denied = self.gate.confirm_denied_processes(entries, since)
-        if not apps.get('stableZero') or denied is None:
-            self.trip('锁定期间出现未核实为拒绝执行的受保护应用进程')
+        with self._lease_covered(30.0):
+            with transition():
+                self.fw.load(BLOCK)
+            # Large protected binaries (e.g. ~290 MB CLIs) can spend ~200-400 ms paused inside
+            # kernel ES_EVENT_TYPE_AUTH_EXEC while Santa hashes them. Now that PF BLOCK is active,
+            # give Santa a brief window to finish its kernel DENY before sending SIGTERM.
+            settle_until = time.monotonic() + AUTH_EXEC_SETTLE_SECONDS
+            while time.monotonic() < settle_until and protected_processes(self.m):
+                time.sleep(0.05)
+            apps = stop_protected_apps(self.m)
+            denied = self.gate.confirm_denied_processes(entries, since)
+            if not apps.get('stableZero') or denied is None:
+                self.trip('锁定期间出现未核实为拒绝执行的受保护应用进程')
+                return True
+            self.gatecheck(True)
+            self.emit('BLOCKED_LAUNCH_CONFIRMED', pids=list(denied))
+            if ordinary:
+                # The BLOCK above was only for verification: the launch was denied and nothing runs,
+                # so ordinary traffic is released again instead of staying blocked.
+                self.restore_ordinary(after_denied_launch=True)
             return True
-        self.gatecheck(True)
-        self.emit('BLOCKED_LAUNCH_CONFIRMED', pids=list(denied))
-        if ordinary:
-            # The BLOCK above was only for verification: the launch was denied and nothing runs,
-            # so ordinary traffic is released again instead of staying blocked.
-            self.restore_ordinary(after_denied_launch=True)
-        return True
 
     def _learn_once(self):
         from guardlib import connections
@@ -1660,12 +1834,28 @@ class Resident(Guard):
             self.poll_exit_probe(now)
 
             if self.leak_job and self.leak_job.done():
-                result = self.leak_job.result()
+                try:
+                    result = self.leak_job.result()
+                except Exception as exc:
+                    self.leak_job = None
+                    raise self._record_leak_probe_failure(exc) from exc
                 self.leak_job = None
                 self.state['leaks'] = result
                 self.observed_leaks()
                 if not result['ok']:
-                    raise RuntimeError('物理出口泄漏探针发现放行')
+                    failed_key = next(
+                        (
+                            key
+                            for key, field in (
+                                ('tcp-leak', 'physicalTCPBlocked'),
+                                ('dns-leak', 'physicalDNSBlocked'),
+                                ('ipv6-leak', 'physicalIPv6Blocked'),
+                            )
+                            if result.get(field) is not True
+                        ),
+                        'dns-tcp-leak',
+                    )
+                    raise CheckFailure(failed_key, '物理出口泄漏探针发现放行')
             if not self.leak_job and now - self.last_leak > LEAK_PROBE_INTERVAL:
                 self.leak_job = self.pool.submit(probes, self.m)
                 self.last_leak = now
@@ -1686,16 +1876,35 @@ class Resident(Guard):
                 self.last_structure = now
             if self.handle_locked_launch():
                 return
-            if now - self.last_security > 3:
+            if now - self.last_security > LOCKED_SECURITY_CHECK_INTERVAL:
                 try:
                     self.gatecheck(True, proof=False)
+                except CheckFailure as exc:
+                    if isinstance(exc.__cause__, LaunchGateInventoryDrift):
+                        try:
+                            self._prepare_and_record_gate('应用在锁定期间更新，已重新锁定新版程序')
+                            self.state.pop('gateError', None)
+                            self.emit('APP_UPDATED_ON_STOP_REPREPARED')
+                        except Exception as prep_exc:
+                            self.state.update(strictLaunchGateAvailable=False, gateError=str(prep_exc), phase='BLOCKED')
+                            self.cooldown.deadline = None
+                        else:
+                            if not protected_processes(self.m):
+                                self.cooldown.start(continuous(), True, True)
+                            if self.cooldown.deadline is not None:
+                                self.state['phase'] = 'COOLDOWN'
+                    else:
+                        self.state.update(strictLaunchGateAvailable=False, gateError=str(exc), phase='BLOCKED')
+                        self.cooldown.deadline = None
                 except Exception as exc:
                     self.state.update(strictLaunchGateAvailable=False, gateError=str(exc), phase='BLOCKED')
                     self.cooldown.deadline = None
                 else:
+                    self.state.pop('gateError', None)
                     if not protected_processes(self.m):
                         self.cooldown.start(continuous(), True, True)
-                    self.state['phase'] = 'COOLDOWN'
+                    if self.cooldown.deadline is not None:
+                        self.state['phase'] = 'COOLDOWN'
                 self.last_security = continuous()
             if not protected_processes(self.m) and self.cooldown.may_restore(
                 continuous(),
@@ -1707,7 +1916,7 @@ class Resident(Guard):
         elif phase == 'ORDINARY_LOCKED':
             if self.handle_locked_launch(ordinary=True):
                 return
-            if now - self.last_security > 2:
+            if now - self.last_security > LOCKED_SECURITY_CHECK_INTERVAL:
                 self.gatecheck(True, proof=False)
                 self.last_security = continuous()
 

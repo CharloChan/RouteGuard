@@ -123,6 +123,87 @@ class NativeDoHResolverTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'public IPv4 required'):
             resolver('lan.example.com')
 
+    def test_chunked_doh_response_with_trailers_drains_cleanly_for_keepalive(self):
+        body1 = json.dumps({'Status': 0, 'Answer': [{'type': 1, 'TTL': 60, 'data': '1.2.3.4'}]}).encode('utf-8')
+        body2 = json.dumps({'Status': 0, 'Answer': [{'type': 1, 'TTL': 60, 'data': '5.6.7.8'}]}).encode('utf-8')
+        chunked1 = (
+            b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n'
+            + f'{len(body1):x}\r\n'.encode('ascii')
+            + body1
+            + b'\r\n0\r\nX-Trailer-A: 1\r\nX-Trailer-B: 2\r\n\r\n'
+        )
+        resp2 = self._http_json({'Status': 0, 'Answer': [{'type': 1, 'TTL': 60, 'data': '5.6.7.8'}]})
+        sock = FakeTLSSocket([chunked1, resp2])
+        resolver = ipv4_gateway.Resolver(17890, doh_endpoints=(ipv4_gateway.DOH_ENDPOINTS[0],))
+        resolver._open_tls_locked = lambda: sock
+        self.assertEqual(resolver('chunked1.example.com'), '1.2.3.4')
+        self.assertEqual(resolver('chunked2.example.com'), '5.6.7.8')
+        self.assertEqual(len(sock.sent), 2)
+
+    def test_single_flight_deduplicates_same_host_and_pool_parallelizes_distinct_hosts(self):
+        import threading
+        import time
+
+        gate = threading.Event()
+        started = threading.Event()
+        opened = []
+
+        class BlockingTLSSocket(FakeTLSSocket):
+            def recv(self, size):
+                started.set()
+                gate.wait(timeout=3)
+                return super().recv(size)
+
+        resolver = ipv4_gateway.Resolver(17890, doh_endpoints=(ipv4_gateway.DOH_ENDPOINTS[0],), max_concurrent=4)
+
+        def open_same():
+            s = BlockingTLSSocket([self._http_json({'Status': 0, 'Answer': [{'type': 1, 'TTL': 60, 'data': '1.2.3.4'}]})])
+            opened.append(s)
+            return s
+
+        resolver._open_tls_locked = open_same
+        out = []
+        t1 = threading.Thread(target=lambda: out.append(resolver('same.example.com')))
+        t2 = threading.Thread(target=lambda: out.append(resolver('same.example.com')))
+        t1.start()
+        self.assertTrue(started.wait(timeout=2))
+        t2.start()
+        time.sleep(0.05)
+        gate.set()
+        t1.join(timeout=3); t2.join(timeout=3)
+        self.assertEqual(out, ['1.2.3.4', '1.2.3.4'])
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(resolver.queries, 1)
+        self.assertEqual(resolver.hits, 1)
+
+        # Distinct hosts open parallel sockets simultaneously (barrier proves true concurrency).
+        barrier = threading.Barrier(2, timeout=3)
+        resolver2 = ipv4_gateway.Resolver(17890, doh_endpoints=(ipv4_gateway.DOH_ENDPOINTS[0],), max_concurrent=4)
+        socks_opened = []
+
+        class BarrierTLSSocket(FakeTLSSocket):
+            def recv(self, size):
+                barrier.wait()
+                return super().recv(size)
+
+        def open_parallel():
+            idx = len(socks_opened)
+            ip = '1.2.3.4' if idx == 0 else '5.6.7.8'
+            s = BarrierTLSSocket([self._http_json({'Status': 0, 'Answer': [{'type': 1, 'TTL': 60, 'data': ip}]})])
+            socks_opened.append(s)
+            return s
+
+        resolver2._open_tls_locked = open_parallel
+        results = {}
+        ta = threading.Thread(target=lambda: results.__setitem__('a', resolver2('a.example.com')))
+        tb = threading.Thread(target=lambda: results.__setitem__('b', resolver2('b.example.com')))
+        ta.start(); tb.start()
+        ta.join(timeout=3); tb.join(timeout=3)
+        self.assertEqual(len(socks_opened), 2)
+        self.assertEqual(set(results.values()), {'1.2.3.4', '5.6.7.8'})
+        resolver2.close()
+        self.assertTrue(all(s.closed for s in socks_opened))
+
 
 class IsolatedChromeProbeTests(unittest.TestCase):
     def test_dns_witness_latches_first_failure_and_blocks_replay(self):

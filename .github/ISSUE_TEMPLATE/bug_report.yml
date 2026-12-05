@@ -1,0 +1,44 @@
+name: 问题反馈 / Bug Report
+description: 反馈程序缺陷、状态异常或兼容性问题（请勿提交安全漏洞）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **隐私与安全提醒**：请**切勿**粘贴节点地址、密码、订阅链接或个人公网 IP。安全漏洞请通过仓库 **Security → Report a vulnerability** 私密提交。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简明描述发生了什么，以及你预期的行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开「线路保护」并选择……
+        2. 点击「检查并启用」……
+        3. 出现异常……
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 请填写 macOS 版本、芯片型号、代理客户端及版本、Santa 版本。
+      placeholder: "macOS 15.x (Apple Silicon), Clash Verge 2.x, Santa 2026.x, RouteGuard v1.0.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断摘要（可选）
+      description: 可在应用「偏好设置 → 关于 → 复制摘要」或「活动 → 导出诊断…」获取已脱敏内容。
+      render: text

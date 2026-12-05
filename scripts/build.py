@@ -7,11 +7,16 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
+
+MACOS_DEPLOYMENT_TARGET = '14.0'
+APPLE_SILICON_TARGET = f'arm64-apple-macos{MACOS_DEPLOYMENT_TARGET}'
 
 ROOT = Path(__file__).resolve().parent.parent
 DAEMON_DIR = ROOT / 'daemon'
@@ -37,6 +42,7 @@ PRODUCTION_MODULES = [
     'lifecycle.py',
     'network_watch.py',
     'protected_apps.py',
+    'proxy_clients.py',
     'recovery.py',
     'redact.py',
     'resident.py',
@@ -87,7 +93,14 @@ def build_helpers(dist: Path):
     dist.mkdir(parents=True, exist_ok=True)
     canary_bin = dist / 'GuardExecCanary'
     subprocess.run(
-        ['clang', '-O2', str(HELPERS_DIR / 'GuardExecCanary.c'), '-o', str(canary_bin)],
+        [
+            'clang',
+            '-O2',
+            f'-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET}',
+            str(HELPERS_DIR / 'GuardExecCanary.c'),
+            '-o',
+            str(canary_bin),
+        ],
         check=True,
     )
     canary_bin.chmod(0o755)
@@ -99,6 +112,8 @@ def build_helpers(dist: Path):
             [
                 'swiftc',
                 '-O',
+                '-target',
+                APPLE_SILICON_TARGET,
                 *cache_flags,
                 '-import-objc-header',
                 str(HELPERS_DIR / 'PowerMessages.h'),
@@ -111,6 +126,49 @@ def build_helpers(dist: Path):
         )
     sleep_bin.chmod(0o700)
     return canary_bin, sleep_bin
+
+
+def write_backend_payload_archive(dist: Path, archive_path: Path) -> Path:
+    """Pack the verified backend modules, compiled helpers, manifest, and root installers
+    into a deterministic tar archive bundled inside 线路保护.app/Contents/Resources/payload/.
+    """
+    manifest_path = dist / 'manifest.json'
+    if not manifest_path.is_file():
+        raise RuntimeError('dist/manifest.json missing; run write_manifest() before packing payload')
+    manifest = json.loads(manifest_path.read_text())
+
+    entries = [
+        (manifest_path, 'dist/manifest.json', 0o644),
+        (dist / 'GuardExecCanary', 'dist/GuardExecCanary', 0o755),
+        (dist / 'SleepFence', 'dist/SleepFence', 0o755),
+        (ROOT / 'scripts' / 'install_fresh.py', 'scripts/install_fresh.py', 0o644),
+        (ROOT / 'scripts' / 'upgrade_resident.py', 'scripts/upgrade_resident.py', 0o644),
+    ]
+    for rel in sorted(manifest['sha256']):
+        if rel in ('GuardExecCanary', 'SleepFence'):
+            continue
+        entries.append((DAEMON_DIR / rel, f'daemon/{rel}', 0o644))
+
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, 'w') as tf:
+        for src, arcname, mode in entries:
+            if not src.is_file():
+                raise RuntimeError(f'missing payload source file: {src}')
+            info = tf.gettarinfo(str(src), arcname=arcname)
+            info.uid = 0
+            info.gid = 0
+            info.uname = ''
+            info.gname = ''
+            info.mtime = 0
+            info.mode = mode
+            with open(src, 'rb') as fh:
+                tf.addfile(info, fh)
+    return archive_path
+
+
+def read_app_version() -> str:
+    plist = plistlib.loads((APP_DIR / 'Info.plist').read_bytes())
+    return str(plist.get('CFBundleShortVersionString') or '1.0.0')
 
 
 # A self-signed code signing certificate with this name, created once in the login keychain,
@@ -130,7 +188,7 @@ def default_sign_identity() -> str:
     return '-'
 
 
-def build_app(dist: Path, sign_identity: str = '-', install: bool = False) -> Path:
+def build_app(dist: Path, sign_identity: str = '-', install: bool = False, portable: bool = False) -> Path:
     dist.mkdir(parents=True, exist_ok=True)
     app_name = '线路保护.app'
     final_app = dist / app_name
@@ -151,23 +209,35 @@ def build_app(dist: Path, sign_identity: str = '-', install: bool = False) -> Pa
             shutil.copyfile(icon_src, resources_dir / 'AppIcon.icns')
         tools_dir = resources_dir / 'tools'
         tools_dir.mkdir(parents=True, exist_ok=True)
-        for script_name in ('emergency_recover.command', 'uninstall.command', 'uninstall.py'):
+        for script_name in ('emergency_recover.command', 'uninstall.command', 'uninstall.py', 'install_bundled.py'):
             src_script = ROOT / 'scripts' / script_name
             if src_script.exists():
                 dst_script = tools_dir / script_name
                 shutil.copyfile(src_script, dst_script)
-                if script_name.endswith('.command'):
+                if script_name.endswith('.command') or script_name == 'install_bundled.py':
                     dst_script.chmod(0o755)
-        # The checklist runs the same prerequisite check as scripts/install.command; source-root
-        # tells it where that installer lives.
+        # Bundle minimal recovery/uninstall dependencies so in-app maintenance buttons work
+        # self-contained even if the source repo was moved or /Library/.../LocalRouteGuard is absent.
+        tools_daemon = tools_dir / 'daemon'
+        tools_daemon.mkdir(parents=True, exist_ok=True)
+        for mod_name in ('guardlib.py', 'recovery.py', 'launch_gate.py', 'protected_apps.py'):
+            src_mod = DAEMON_DIR / mod_name
+            if src_mod.is_file():
+                shutil.copyfile(src_mod, tools_daemon / mod_name)
+        # Bundle the full SHA-256 verified backend payload so the app can install/upgrade its
+        # daemon directly from inside 线路保护.app without needing the source tree.
+        write_backend_payload_archive(dist, resources_dir / 'payload' / 'backend.tar')
         shutil.copyfile(DAEMON_DIR / 'preflight.py', tools_dir / 'preflight.py')
-        (tools_dir / 'source-root').write_text(str(ROOT) + '\n')
+        if not portable:
+            (tools_dir / 'source-root').write_text(str(ROOT) + '\n')
 
         binary = macos_dir / 'RouteGuard'
         subprocess.run(
             [
                 'swiftc',
                 '-O',
+                '-target',
+                APPLE_SILICON_TARGET,
                 *cache_flags,
                 '-parse-as-library',
                 *[str(APP_DIR / f) for f in APP_SWIFT_SOURCES],
@@ -178,7 +248,14 @@ def build_app(dist: Path, sign_identity: str = '-', install: bool = False) -> Pa
             check=True,
         )
         binary.chmod(0o755)
-        subprocess.run(['/usr/bin/xattr', '-cr', str(staged)], check=False)
+        def strip_detritus(target: Path):
+            # On iCloud-synced Desktop/Documents, `xattr -cr` can abort early on protected
+            # fileprovider/provenance xattrs, leaving com.apple.FinderInfo behind for codesign to reject.
+            subprocess.run(['/usr/bin/xattr', '-cr', str(target)], check=False, stderr=subprocess.DEVNULL)
+            for attr in ('com.apple.FinderInfo', 'com.apple.ResourceFork', 'com.apple.quarantine'):
+                subprocess.run(['/usr/bin/xattr', '-dr', attr, str(target)], check=False, stderr=subprocess.DEVNULL)
+
+        strip_detritus(staged)
         subprocess.run(['codesign', '--force', '--deep', '--sign', sign_identity, str(staged)], check=True)
         subprocess.run(['codesign', '--verify', '--deep', '--strict', str(staged)], check=True)
 
@@ -186,10 +263,13 @@ def build_app(dist: Path, sign_identity: str = '-', install: bool = False) -> Pa
             if target.exists():
                 shutil.rmtree(target)
             shutil.copytree(staged, target, copy_function=shutil.copyfile)
-            subprocess.run(['/usr/bin/xattr', '-cr', str(target)], check=False)
+            strip_detritus(target)
             (target / 'Contents/MacOS/RouteGuard').chmod(0o755)
             for cmd in (target / 'Contents/Resources/tools').glob('*.command'):
                 cmd.chmod(0o755)
+            bundled_installer = target / 'Contents/Resources/tools/install_bundled.py'
+            if bundled_installer.is_file():
+                bundled_installer.chmod(0o755)
             subprocess.run(['codesign', '--verify', '--deep', '--strict', str(target)], check=True)
 
         finalize_bundle(final_app)
@@ -200,6 +280,72 @@ def build_app(dist: Path, sign_identity: str = '-', install: bool = False) -> Pa
             finalize_bundle(installed)
 
     return final_app
+
+
+FIRST_OPEN_GUIDE_TEXT = """线路保护（RouteGuard）安装与首次打开说明
+========================================
+
+适用环境：Apple Silicon（M 系列芯片）· macOS 14 及以上
+
+一、安装应用
+1. 将「线路保护.app」拖入右侧的「Applications（应用程序）」文件夹。
+2. 请从「应用程序」中打开，不要直接从磁盘映像内运行。
+
+二、首次打开授权（仅首次需要）
+本应用使用本地自签名证书构建，未经过 Apple 商业开发者公证。
+首次打开时若 macOS 提示“无法验证开发者”或“无法打开”：
+1. 先点击弹窗中的「完成」（不要点“移到废纸篓”）。
+2. 打开「系统设置 → 隐私与安全性」，滑到页面底部找到「线路保护」。
+3. 点击「仍要打开」并输入开机密码确认；此后每次打开均不再提示。
+
+（如果更习惯终端，也可运行：
+  xattr -dr com.apple.quarantine "/Applications/线路保护.app"）
+
+三、应用内环境准备与后台安装
+打开「线路保护」后，界面内的「环境准备」清单会自动检测并引导完成：
+- Xcode 命令行工具、Clash/Mihomo（服务模式 + TUN）、Santa（系统扩展 + 完全磁盘访问）、Chrome。
+- 准备就绪后，直接在应用内点击「安装后台保护服务」并输入管理员密码即可完成部署，无需手动运行脚本。
+"""
+
+
+def build_dmg(app_path: Path, dist: Path) -> Path:
+    version = read_app_version()
+    dmg_path = dist / f'线路保护-{version}-arm64.dmg'
+    with tempfile.TemporaryDirectory(prefix='routeguard-dmg-', dir='/tmp') as tmp:
+        stage = Path(tmp) / 'stage'
+        stage.mkdir(parents=True)
+        staged_app = stage / app_path.name
+        shutil.copytree(app_path, staged_app, copy_function=shutil.copyfile)
+        subprocess.run(['/usr/bin/xattr', '-cr', str(staged_app)], check=False, stderr=subprocess.DEVNULL)
+        (staged_app / 'Contents/MacOS/RouteGuard').chmod(0o755)
+        for cmd in (staged_app / 'Contents/Resources/tools').glob('*.command'):
+            cmd.chmod(0o755)
+        bundled_installer = staged_app / 'Contents/Resources/tools/install_bundled.py'
+        if bundled_installer.is_file():
+            bundled_installer.chmod(0o755)
+        subprocess.run(['codesign', '--verify', '--deep', '--strict', str(staged_app)], check=True)
+
+        os.symlink('/Applications', stage / 'Applications')
+        (stage / '首次打开说明.txt').write_text(FIRST_OPEN_GUIDE_TEXT, encoding='utf-8')
+
+        if dmg_path.exists():
+            dmg_path.unlink()
+        subprocess.run(
+            [
+                '/usr/bin/hdiutil',
+                'create',
+                '-volname',
+                '线路保护',
+                '-srcfolder',
+                str(stage),
+                '-ov',
+                '-format',
+                'UDZO',
+                str(dmg_path),
+            ],
+            check=True,
+        )
+    return dmg_path
 
 
 def write_manifest(dist: Path, canary_bin: Path, sleep_bin: Path) -> Path:
@@ -227,7 +373,7 @@ def run_swift_tests():
         test_bin = tmp_path / 'LiveTests'
         subprocess.run(
             [
-                'swiftc', '-O', '-parse-as-library', *cache_flags,
+                'swiftc', '-O', '-target', APPLE_SILICON_TARGET, '-parse-as-library', *cache_flags,
                 str(APP_DIR / 'LiveGuard.swift'),
                 str(APP_DIR / 'GuardDesignSystem.swift'),
                 str(APP_DIR / 'OnboardingViews.swift'),
@@ -257,6 +403,8 @@ def main():
     parser = argparse.ArgumentParser(description='Build RouteGuard helpers, app, and verified manifest.')
     parser.add_argument('--sign', default=None, help=f'Codesign identity for 线路保护.app (default: "{STABLE_SIGNING_IDENTITY}" if present, else ad-hoc "-")')
     parser.add_argument('--install-app', action='store_true', help='Install built 线路保护.app to ~/Applications')
+    parser.add_argument('--portable', action='store_true', help='Omit local source-root metadata for standalone distribution')
+    parser.add_argument('--dmg', action='store_true', help='Package a self-contained distributable .dmg in dist/ (implies --portable)')
     parser.add_argument('--skip-app', action='store_true', help='Skip building the SwiftUI app')
     parser.add_argument('--test', action='store_true', help='Run Swift and Python test suites after building')
     args = parser.parse_args()
@@ -266,8 +414,17 @@ def main():
     print(f'Built helpers & manifest: {manifest_path}')
 
     if not args.skip_app:
-        app_path = build_app(DIST_DIR, sign_identity=args.sign or default_sign_identity(), install=args.install_app)
+        portable = args.portable or args.dmg
+        app_path = build_app(
+            DIST_DIR,
+            sign_identity=args.sign or default_sign_identity(),
+            install=args.install_app,
+            portable=portable,
+        )
         print(f'Built & verified app: {app_path}')
+        if args.dmg:
+            dmg_path = build_dmg(app_path, DIST_DIR)
+            print(f'Built distributable DMG: {dmg_path}')
 
     if args.test:
         print('Running Swift LiveTests...')

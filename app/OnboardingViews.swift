@@ -134,12 +134,12 @@ struct PreflightReadinessView: View {
             mapMode: mapMode,
             phase: "PAUSED",
             isStarting: false,
-            entry: live.frontGeo,
-            exit: live.exitGeo,
+            entry: live.connected ? live.frontGeo : nil,
+            exit: live.connected ? live.exitGeo : nil,
             entryName: GuardGeoEngine.stripLeadingFlagEmoji(live.snapshot?.chain?.first ?? "前置"),
             exitName: GuardGeoEngine.stripLeadingFlagEmoji(live.snapshot?.chain?.last ?? "落地"),
-            entryNetwork: live.frontNetwork,
-            exitNetwork: live.exitNetwork,
+            entryNetwork: live.connected ? live.frontNetwork : nil,
+            exitNetwork: live.connected ? live.exitNetwork : nil,
             homeLocation: homeLocation,
             pingTrigger: 0,
             holdReleaseProgress: 0,
@@ -151,27 +151,17 @@ struct PreflightReadinessView: View {
                 HStack(spacing: 6) {
                     Color.clear.frame(width: 68, height: 26)
                     Spacer()
-                    HStack(spacing: 0) {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(report.ready ? theme.accent : Color.orange)
-                                .frame(width: 6, height: 6)
-                            Text(report.ready ? "准备就绪" : "环境准备")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                        }
-                        .padding(.horizontal, 9).padding(.vertical, 5)
-                        .background((report.ready ? theme.accent : Color.orange).opacity(0.14), in: Capsule())
-
-                        Text("\(report.passedCount)/\(report.totalCount) 就绪")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.76))
-                            .contentTransition(motion ? .numericText() : .identity)
-                            .padding(.horizontal, 9).padding(.vertical, 5)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(report.ready ? theme.accent : Color.orange)
+                            .frame(width: 6, height: 6)
+                        Text(report.ready ? "准备就绪" : "环境准备")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
                     }
-                    .padding(2)
-                    .background(Color.white.opacity(0.05), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8))
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background((report.ready ? theme.accent : Color.orange).opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder((report.ready ? theme.accent : Color.orange).opacity(0.32), lineWidth: 0.8))
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 9)
@@ -181,25 +171,46 @@ struct PreflightReadinessView: View {
 
     @ViewBuilder
     private var readinessCard: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             progressHeader
 
-            if report.ready {
-                allReadyBanner
-            } else {
-                if let focus = report.primaryMissing {
-                    focusedMissingCard(focus)
-                        .transition(motion ? .opacity.combined(with: .scale(scale: 0.96)) : .opacity)
+            if LiveStore.isRunningFromDiskImage {
+                HStack(spacing: 7) {
+                    Image(systemName: "externaldrive.badge.exclamationmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    Text("请先将「线路保护.app」拖入「应用程序」再启动")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.90))
+                    Spacer(minLength: 0)
                 }
-                if !report.otherMissing.isEmpty {
-                    queuedMissingSection
-                }
-                if !report.passedItems.isEmpty {
-                    passedSummarySection
-                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.8))
             }
 
-            Spacer(minLength: 2)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if report.ready {
+                        allReadyBanner
+                    } else {
+                        if let focus = report.primaryMissing {
+                            focusedMissingCard(focus)
+                                .transition(motion ? .opacity.combined(with: .scale(scale: 0.96)) : .opacity)
+                        }
+                        if !report.otherMissing.isEmpty {
+                            queuedMissingSection
+                        }
+                        if !report.passedItems.isEmpty {
+                            passedSummarySection
+                        }
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+            .scrollVerticalFade(top: 4, bottom: 12)
+
             bottomFooter
         }
         .padding(14)
@@ -216,11 +227,11 @@ struct PreflightReadinessView: View {
     private var progressHeader: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
-                Text(report.ready ? "运行环境已就绪" : "完成以下准备即可启用保护")
+                Text(report.ready ? "运行环境已就绪" : "还差 \(max(1, report.totalCount - report.passedCount)) 项准备")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(.white.opacity(0.96))
                 Spacer()
-                Text("\(report.passedCount) / \(report.totalCount) 已就绪")
+                Text("\(report.passedCount) / \(report.totalCount)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(theme.accent)
                     .contentTransition(motion ? .numericText() : .identity)
@@ -324,20 +335,36 @@ struct PreflightReadinessView: View {
                 .transition(motion ? .opacity.combined(with: .move(edge: .top)) : .opacity)
             }
 
+            let useBundledInstaller = focus.id == "daemon" && LiveStore.hasBundledBackendInstaller
+            let effectiveActionLabel: String? = {
+                if useBundledInstaller {
+                    if live.installingBackend { return "正在授权并安装后台…" }
+                    return focus.detail == "已安装但未响应" ? "修复并启动后台" : "安装后台保护服务"
+                }
+                return focus.actionLabel
+            }()
+
             HStack(spacing: 8) {
-                if let label = focus.actionLabel, !label.isEmpty {
+                if let label = effectiveActionLabel, !label.isEmpty {
                     Button {
                         performPrimaryAction(for: focus)
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: isCopied ? "checkmark" : primarySymbol(for: focus.effectiveActionKind))
-                                .font(.system(size: 11, weight: .semibold))
-                                .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                            if useBundledInstaller && live.installingBackend {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.75)
+                            } else {
+                                Image(systemName: isCopied ? "checkmark" : (useBundledInstaller ? "lock.shield.fill" : primarySymbol(for: focus.effectiveActionKind)))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                            }
                             Text(isCopied ? "已复制指令" : label)
                                 .font(.system(size: 12, weight: .semibold))
                         }
                     }
                     .buttonStyle(JewelProminentButtonStyle(fullWidth: true, accentOverride: isCopied ? theme.accent : nil))
+                    .disabled(useBundledInstaller && live.installingBackend)
                 }
 
                 if let secLabel = focus.secondaryLabel, !secLabel.isEmpty {
@@ -357,6 +384,20 @@ struct PreflightReadinessView: View {
                             .foregroundStyle(secCopied ? theme.accent : .white.opacity(0.86))
                     }
                     .buttonStyle(GlassSecondaryButtonStyle())
+                    .disabled(useBundledInstaller && live.installingBackend)
+                }
+            }
+
+            if useBundledInstaller && !live.backendInstallError.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.danger)
+                        .padding(.top, 1)
+                    Text(live.backendInstallError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.danger.opacity(0.95))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -403,9 +444,6 @@ struct PreflightReadinessView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.white.opacity(0.68))
                     Spacer()
-                    Text("已就绪")
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(theme.accent.opacity(0.78))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -420,24 +458,45 @@ struct PreflightReadinessView: View {
 
     @ViewBuilder
     private var bottomFooter: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.system(size: 10))
-                .foregroundStyle(theme.accent.opacity(0.85))
-            Text("切回窗口时自动复检，全部就绪后自动进入")
-                .font(.system(size: 10))
-                .foregroundStyle(.white.opacity(0.46))
+        HStack(spacing: 8) {
+            Button {
+                GuardHaptics.tap()
+                GuardSoundEngine.tick()
+                onRecheck()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("立即复检")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundStyle(theme.accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(theme.accent.opacity(0.11), in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.accent.opacity(0.30), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("切回窗口时自动复检，也可点击手动复检")
+
             Spacer()
+
             if let onDismissLater {
                 Button("稍后处理") { onDismissLater() }
                     .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.56))
             }
         }
     }
 
     private func performPrimaryAction(for item: PreflightCheckItem) {
+        if item.id == "daemon" && LiveStore.hasBundledBackendInstaller {
+            GuardHaptics.confirm()
+            GuardSoundEngine.tick()
+            live.installOrUpgradeBackend()
+            return
+        }
         switch item.effectiveActionKind {
         case .openSettings:
             if let raw = item.actionValue, let url = URL(string: raw) { NSWorkspace.shared.open(url) }
@@ -634,9 +693,9 @@ enum FirstUseTourStep: Int, CaseIterable, Equatable, Sendable {
     var detail: String {
         switch self {
         case .routeGlobe: return "受保护应用的流量先经前置加密中转，再由固定落地出口离开，确保出口 IP 始终一致。"
-        case .routesAndApps: return "桌面应用与原生 CLI（如 claude、codex）加入清单后锁定固定出口，其余日常应用保持原 Clash 分流；暂停态可换线路、收藏多套方案并用 ‹ › 快捷切换。"
+        case .routesAndApps: return "桌面应用与原生 CLI（如 claude、codex）加入清单后锁定固定出口，其余日常应用保持原代理客户端分流；暂停态可换线路、收藏多套方案并用 ‹ › 快捷切换。"
         case .topStatusBar: return "顶部可随时查看 25 项自检矩阵与运行记录脉冲图；按下 ⌘K 可一键复检、切主题或直达任意功能。"
-        case .privacyAndAwake: return "点 👁 一键隐藏出口 IP 防截屏录屏泄露，开「防休眠」避免挂机断链；关闭主窗口后顶部菜单栏仍常驻控制。"
+        case .privacyAndAwake: return "点击眼睛图标一键隐藏出口 IP 防截屏录屏泄露，开启「防休眠」避免挂机断链；关闭主窗口后顶部菜单栏仍常驻控制。"
         case .pauseAndFailClosed: return "保护中向右滑动即可安全暂停；若出口波动或合盖睡眠，系统会自动断网阻断、冻结受保护应用并在唤醒或冷却后复检。"
         case .armProtection: return "启用时会先安全退出已选受保护应用，并完成 25 项隔离与出口自检，全部通过后即锁定固定出口。"
         }
@@ -973,10 +1032,10 @@ struct FirstUseTourOverlay: View {
                 .contentShape(maskShape, eoFill: true)
                 .onTapGesture { triggerFocusPulse() }
         } else {
-            // Full underlying protection for sandbox steps: zero accidental taps on any underlying app button!
+            // Full underlying protection for sandbox steps: deeper scrim recedes background controls cleanly so sandbox widgets stand out.
             ZStack {
                 maskShape
-                    .fill(Color.black.opacity(0.66), style: FillStyle(eoFill: true))
+                    .fill(Color.black.opacity(0.78), style: FillStyle(eoFill: true))
                 Color.clear
             }
             .contentShape(Rectangle())
@@ -984,23 +1043,21 @@ struct FirstUseTourOverlay: View {
         }
     }
 
-    /// Anchors card cleanly below top cutouts or directly above bottom cutouts with zero overlap.
+    /// Single persistent VStack keeps structural view identity intact across all 6 steps so matchedGeometryEffect,
+    /// symbol morphs, rolling numbers, and smooth card gliding actually animate between upper & lower targets.
     @ViewBuilder
     private func cardPlacement(for active: FirstUseTourStep, cutout: CGRect, container: CGSize, caretNormX: CGFloat) -> some View {
-        if active.cardBelowCutout {
-            VStack(spacing: 0) {
-                Color.clear.frame(height: min(container.height - 230, cutout.maxY + 8)).allowsHitTesting(false)
-                tourCard(for: active, caretNormX: caretNormX)
-                    .padding(.horizontal, 16)
-                Spacer(minLength: 0).allowsHitTesting(false)
-            }
-        } else {
-            VStack(spacing: 0) {
-                Spacer(minLength: 0).allowsHitTesting(false)
-                tourCard(for: active, caretNormX: caretNormX)
-                    .padding(.horizontal, 16)
-                Color.clear.frame(height: max(16, container.height - cutout.minY + 8)).allowsHitTesting(false)
-            }
+        let topHeight = min(container.height - 230, cutout.maxY + 8)
+        let bottomHeight = max(16, container.height - cutout.minY + 8)
+        VStack(spacing: 0) {
+            Color.clear
+                .frame(minHeight: active.cardBelowCutout ? topHeight : 0, maxHeight: active.cardBelowCutout ? topHeight : .infinity)
+                .allowsHitTesting(false)
+            tourCard(for: active, caretNormX: caretNormX)
+                .padding(.horizontal, 16)
+            Color.clear
+                .frame(minHeight: active.cardBelowCutout ? 0 : bottomHeight, maxHeight: active.cardBelowCutout ? .infinity : bottomHeight)
+                .allowsHitTesting(false)
         }
     }
 
@@ -1442,8 +1499,8 @@ struct FirstUseTourOverlay: View {
                     .foregroundStyle(theme.accent)
                 Spacer()
                 Text("设置可重看")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.48))
             }
             .padding(.top, 2)
         }
@@ -1451,20 +1508,23 @@ struct FirstUseTourOverlay: View {
 
     private func miniNodeBadge(_ text: String, symbol: String, tint: Color) -> some View {
         HStack(spacing: 3.5) {
-            Image(systemName: symbol).font(.system(size: 9, weight: .semibold)).foregroundStyle(tint)
-            Text(text).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(tint).lineLimit(1)
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(tint)
+            Text(text).font(.system(size: 10, weight: .semibold)).foregroundStyle(tint).lineLimit(1)
         }
     }
 
     private func flowPill(_ text: String, tint: Color, active: Bool) -> some View {
-        Text(text)
-            .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(active ? tint : tint.opacity(0.75))
+        let readableInk: Color = (tint == theme.danger)
+            ? Color(red: 1.0, green: 0.72, blue: 0.74)
+            : (active ? tint : tint.opacity(0.88))
+        return Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(readableInk)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 4.5)
+            .padding(.vertical, 5)
             .background(theme.passBottom.opacity(0.95), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .background(tint.opacity(active ? 0.22 : 0.09), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(tint.opacity(active ? 0.75 : 0.30), lineWidth: active ? 1.0 : 0.7))
+            .background(tint.opacity(active ? 0.24 : 0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(tint.opacity(active ? 0.78 : 0.36), lineWidth: active ? 1.0 : 0.75))
     }
 
     private func triggerFocusPulse() {

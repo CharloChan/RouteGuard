@@ -30,6 +30,7 @@ DOH_ENDPOINTS = (
     ('8.8.8.8', 443, '/resolve', 'dns.google', '8.8.8.8'),
 )
 MAX_DOH_BODY = 65536
+DOH_MAX_CONCURRENT = 4
 DEFAULT_MAX_CONNECTIONS = 1024
 DEFAULT_IDLE_TIMEOUT = 600.0
 
@@ -131,9 +132,21 @@ def _read_http_json_response(sock):
             size_line, buf = buf.split(b'\r\n', 1)
             chunk_size = int(size_line.split(b';', 1)[0].strip(), 16)
             if chunk_size == 0:
-                while b'\r\n' not in buf:
+                # RFC 9112: empty trailer ends immediately with CRLF; non-empty trailers end with CRLF CRLF.
+                trailer_limit = 16384
+                while True:
+                    if buf.startswith(b'\r\n'):
+                        buf = buf[2:]
+                        break
+                    end_idx = buf.find(b'\r\n\r\n')
+                    if end_idx != -1:
+                        buf = buf[end_idx + 4:]
+                        break
+                    if len(buf) > trailer_limit:
+                        raise OSError('DoH response trailers too large')
                     more = sock.recv(4096)
                     if not more:
+                        keep_alive = False
                         break
                     buf += more
                 break
@@ -175,9 +188,18 @@ def _read_http_json_response(sock):
 
 
 class Resolver:
-    """Native TLS DoH (A-only) resolver over the fixed SOCKS5 chain with keep-alive reuse and encrypted failover."""
+    """Native TLS DoH (A-only) resolver over the fixed SOCKS5 chain with concurrent keep-alive pooling and single-flight deduplication."""
 
-    def __init__(self, port, auth=None, ssl_context=None, doh_host=DOH_HOST, doh_port=DOH_PORT, doh_endpoints=None):
+    def __init__(
+        self,
+        port,
+        auth=None,
+        ssl_context=None,
+        doh_host=DOH_HOST,
+        doh_port=DOH_PORT,
+        doh_endpoints=None,
+        max_concurrent=DOH_MAX_CONCURRENT,
+    ):
         self.auth = auth
         self.port = port
         self.doh_host = doh_host
@@ -193,24 +215,48 @@ class Resolver:
         self.cache = {}
         self.lock = threading.Lock()
         self._conn_lock = threading.Lock()
+        self._pool_lock = threading.Lock()
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._pool_sem = threading.Semaphore(self._max_concurrent)
         self._tls_sock = None
+        self._idle_socks = []
+        self._pool_gen = 0
+        self._inflight_lock = threading.Lock()
+        self._inflight = {}
         self.hits = 0
         self.queries = 0
 
+    @staticmethod
+    def _close_socket(sock):
+        if sock is None:
+            return
+        try:
+            sock.close()
+        except OSError:
+            pass
+
     def close(self):
-        with self._conn_lock:
-            self._close_pooled_locked()
+        with self._pool_lock:
+            self._pool_gen += 1
+            sockets = []
+            if self._tls_sock is not None:
+                sockets.append(self._tls_sock)
+                self._tls_sock = None
+            if self._idle_socks:
+                sockets.extend(sock for _, sock in self._idle_socks)
+                self._idle_socks.clear()
+        for sock in sockets:
+            self._close_socket(sock)
 
     def _close_pooled_locked(self):
-        if self._tls_sock is not None:
-            try:
-                self._tls_sock.close()
-            except OSError:
-                pass
-            self._tls_sock = None
+        self._close_socket(self._tls_sock)
+        self._tls_sock = None
+        for _, sock in self._idle_socks:
+            self._close_socket(sock)
+        self._idle_socks.clear()
 
-    def _open_tls_locked(self):
-        ip, port, _, _, tls_sni = self.endpoints[self._endpoint_index]
+    def _open_tls_endpoint(self, endpoint):
+        ip, port, _, _, tls_sni = endpoint
         raw = socks_connect(self.port, ip, port, auth=self.auth, timeout=5)
         try:
             raw.settimeout(5)
@@ -221,7 +267,66 @@ class Resolver:
             raw.close()
             raise
 
+    def _open_tls_locked(self):
+        return self._open_tls_endpoint(self.endpoints[self._endpoint_index])
+
+    def _open_socket_for(self, endpoint_idx):
+        # Preserve test/caller overrides of _open_tls_locked on the primary endpoint.
+        if endpoint_idx == self._endpoint_index or '_open_tls_locked' in self.__dict__:
+            return self._open_tls_locked()
+        return self._open_tls_endpoint(self.endpoints[endpoint_idx])
+
+    def _checkout_socket(self, endpoint_idx):
+        with self._pool_lock:
+            gen = self._pool_gen
+            if self._tls_sock is not None and endpoint_idx == self._endpoint_index:
+                sock = self._tls_sock
+                self._tls_sock = None
+                return sock, True, gen
+            for i, (idx, sock) in enumerate(self._idle_socks):
+                if idx == endpoint_idx:
+                    self._idle_socks.pop(i)
+                    return sock, True, gen
+            return None, False, gen
+
+    def _return_socket(self, sock, endpoint_idx, gen):
+        close_now = False
+        with self._pool_lock:
+            if gen != self._pool_gen or endpoint_idx != self._endpoint_index:
+                close_now = True
+            elif self._tls_sock is None:
+                self._tls_sock = sock
+            elif len(self._idle_socks) < self._max_concurrent - 1:
+                self._idle_socks.append((endpoint_idx, sock))
+            else:
+                close_now = True
+        if close_now:
+            self._close_socket(sock)
+
+    def _promote_endpoint(self, endpoint_idx):
+        stale = []
+        with self._pool_lock:
+            if self._endpoint_index == endpoint_idx:
+                return
+            self._endpoint_index = endpoint_idx
+            if self._tls_sock is not None:
+                stale.append(self._tls_sock)
+                self._tls_sock = None
+            kept = []
+            for idx, sock in self._idle_socks:
+                if idx == endpoint_idx:
+                    kept.append((idx, sock))
+                else:
+                    stale.append(sock)
+            self._idle_socks = kept
+        for sock in stale:
+            self._close_socket(sock)
+
     def _query_endpoint_locked(self, name, endpoint):
+        try:
+            endpoint_idx = self.endpoints.index(endpoint)
+        except ValueError:
+            endpoint_idx = self._endpoint_index
         _, _, path_base, http_host, _ = endpoint
         path = path_base + '?' + urllib.parse.urlencode({'name': name, 'type': 'A'})
         request = (
@@ -231,45 +336,79 @@ class Resolver:
             f'Connection: keep-alive\r\n\r\n'
         ).encode('ascii')
 
-        reused = self._tls_sock is not None
+        sock, reused, gen = self._checkout_socket(endpoint_idx)
         for attempt in range(2 if reused else 1):
-            if self._tls_sock is None:
-                self._tls_sock = self._open_tls_locked()
+            if sock is None:
+                with self._pool_lock:
+                    gen = self._pool_gen
+                sock = self._open_socket_for(endpoint_idx)
             try:
-                self._tls_sock.sendall(request)
-                status, body, keep_alive = _read_http_json_response(self._tls_sock)
-                if not keep_alive:
-                    self._close_pooled_locked()
+                sock.sendall(request)
+                status, body, keep_alive = _read_http_json_response(sock)
                 if status != 200:
+                    self._close_socket(sock)
+                    sock = None
                     raise OSError(f'protected DNS HTTP status {status}')
-                return json.loads(body)
+                data = json.loads(body)
+                if endpoint_idx != self._endpoint_index:
+                    self._promote_endpoint(endpoint_idx)
+                if keep_alive:
+                    self._return_socket(sock, endpoint_idx, gen)
+                else:
+                    self._close_socket(sock)
+                sock = None
+                return data
             except (EOFError, BrokenPipeError, ConnectionResetError):
-                self._close_pooled_locked()
+                self._close_socket(sock)
+                sock = None
                 # Only recover a stale idle keep-alive socket once; never retry a fresh failure.
                 if attempt == 0 and reused:
                     reused = False
                     continue
                 raise OSError('protected DNS failed') from None
             except (OSError, ValueError, ssl.SSLError, http.client.HTTPException) as exc:
-                self._close_pooled_locked()
+                self._close_socket(sock)
+                sock = None
                 raise OSError('protected DNS failed') from exc
 
     def _doh_request(self, name):
-        with self._conn_lock:
+        with self._pool_sem:
             last_error = None
             total = len(self.endpoints)
-            start_idx = self._endpoint_index
+            with self._pool_lock:
+                start_idx = self._endpoint_index
             for offset in range(total):
-                self._endpoint_index = (start_idx + offset) % total
-                if offset > 0:
-                    self._close_pooled_locked()
+                endpoint_idx = (start_idx + offset) % total
                 try:
-                    return self._query_endpoint_locked(name, self.endpoints[self._endpoint_index])
+                    data = self._query_endpoint_locked(name, self.endpoints[endpoint_idx])
+                    if endpoint_idx != self._endpoint_index:
+                        self._promote_endpoint(endpoint_idx)
+                    return data
                 except OSError as exc:
                     last_error = exc
-                    self._close_pooled_locked()
-            self._endpoint_index = start_idx
             raise last_error or OSError('protected DNS failed')
+
+    def _resolve_uncached(self, name):
+        data = self._doh_request(name)
+        if data.get('Status') != 0:
+            raise OSError('DNS failed')
+        values = [public4(x['data']) for x in data.get('Answer', []) if x.get('type') == 1]
+        if not values:
+            raise OSError('no public A record; IPv6 fallback prohibited')
+
+        # CNAME and A TTLs both constrain the cache. Never use an expired answer on error.
+        ttl = min(
+            [300]
+            + [max(0, int(x.get('TTL', 0))) for x in data.get('Answer', []) if x.get('type') in (1, 5)]
+        )
+        if ttl > 0:
+            with self.lock:
+                if len(self.cache) >= 512:
+                    now = cache_clock()
+                    self.cache = {k: v for k, v in self.cache.items() if v[0] > now}
+                if len(self.cache) < 512:
+                    self.cache[name] = (cache_clock() + ttl, values[0])
+        return values[0]
 
     def __call__(self, host, refresh=False):
         try:
@@ -291,28 +430,40 @@ class Resolver:
             if not refresh and cached and cached[0] > cache_clock():
                 self.hits += 1
                 return cached[1]
-            self.queries += 1
 
-        data = self._doh_request(name)
-        if data.get('Status') != 0:
-            raise OSError('DNS failed')
-        values = [public4(x['data']) for x in data.get('Answer', []) if x.get('type') == 1]
-        if not values:
-            raise OSError('no public A record; IPv6 fallback prohibited')
+        # Single-flight deduplication: concurrent callers for the same host share one DoH query.
+        with self._inflight_lock:
+            entry = self._inflight.get(name)
+            if entry is None:
+                event = threading.Event()
+                box = {}
+                self._inflight[name] = (event, box)
+                leader = True
+            else:
+                event, box = entry
+                leader = False
 
-        # CNAME and A TTLs both constrain the cache. Never use an expired answer on error.
-        ttl = min(
-            [300]
-            + [max(0, int(x.get('TTL', 0))) for x in data.get('Answer', []) if x.get('type') in (1, 5)]
-        )
-        if ttl > 0:
+        if not leader:
+            event.wait()
+            if 'error' in box:
+                raise box['error']
             with self.lock:
-                if len(self.cache) >= 512:
-                    now = cache_clock()
-                    self.cache = {k: v for k, v in self.cache.items() if v[0] > now}
-                if len(self.cache) < 512:
-                    self.cache[name] = (cache_clock() + ttl, values[0])
-        return values[0]
+                self.hits += 1
+            return box['value']
+
+        with self.lock:
+            self.queries += 1
+        try:
+            value = self._resolve_uncached(name)
+            box['value'] = value
+            return value
+        except BaseException as exc:
+            box['error'] = exc
+            raise
+        finally:
+            with self._inflight_lock:
+                self._inflight.pop(name, None)
+            event.set()
 
     def needs_refresh(self, names):
         with self.lock:

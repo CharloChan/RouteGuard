@@ -56,6 +56,12 @@ class _Timebase(ctypes.Structure):_fields_=[('numer',ctypes.c_uint32),('denom',c
 _LIBC=ctypes.CDLL(None);_LIBC.mach_continuous_time.restype=ctypes.c_uint64
 _TIMEBASE=_Timebase();_LIBC.mach_timebase_info(ctypes.byref(_TIMEBASE))
 _LIBPROC=ctypes.CDLL('/usr/lib/libproc.dylib')
+try:
+    _RESPONSIBLE_PID=_LIBC.responsibility_get_pid_responsible_for_pid
+    _RESPONSIBLE_PID.restype=ctypes.c_int
+    _RESPONSIBLE_PID.argtypes=[ctypes.c_int]
+except AttributeError:
+    _RESPONSIBLE_PID=None
 def continuous():
     return _LIBC.mach_continuous_time()*_TIMEBASE.numer/_TIMEBASE.denom/1e9
 
@@ -73,12 +79,51 @@ class IPC(http.client.HTTPConnection):
             self.sock=s
         except BaseException:s.close();raise
 
+def _parse_loopback_controller(target):
+    """Parse a strictly loopback HTTP controller (`127.0.0.1:PORT`, `localhost:PORT`, or `http://...`).
+
+    Returns `(host, port)` or `None` if `target` is a Unix socket path. Rejects non-loopback hosts.
+    """
+    text=str(target or '').strip()
+    if not text or text.startswith('/'):
+        return None
+    raw=text
+    if '://' in raw:
+        scheme,rest=raw.split('://',1)
+        if scheme.lower()!='http':
+            raise ValueError('仅支持本机 Unix Socket 或 http://127.0.0.1 控制接口')
+        raw=rest.split('/',1)[0]
+    m=re.fullmatch(r'(?:\[?([^\]:]+)\]?):(\d{1,5})',raw)
+    if not m:
+        raise ValueError('无效的代理控制接口地址')
+    host,port=m.group(1).strip().lower(),int(m.group(2))
+    if not 1<=port<=65535:
+        raise ValueError('代理控制端口超出范围')
+    if host in ('127.0.0.1','localhost','::1'):
+        return ('127.0.0.1' if host!='::1' else '::1',port)
+    try:
+        addr=ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError('仅支持本机回环控制地址（127.0.0.1 / localhost）') from None
+    if not addr.is_loopback:
+        raise ValueError('拒绝连接非本机代理控制地址')
+    return (str(addr),port)
+
 def api(manifest,path,method='GET',body=None,sidecar=False):
     allowed={('GET','/version'),('GET','/configs'),('GET','/rules'),('GET','/connections'),('GET','/proxies'),('PUT','/configs?force=true'),('PATCH','/configs')}
     if (method,path) not in allowed and not (method=='DELETE' and re.fullmatch(r'/connections/[0-9a-fA-F-]{36}',path)):raise ValueError('unsupported operation')
-    c=IPC(str(RUN/'core.sock') if sidecar else manifest['controller'],manifest['uid'])
+    target=str(RUN/'core.sock') if sidecar else manifest['controller']
+    headers={'Content-Type':'application/json'}
+    loopback=None if sidecar else _parse_loopback_controller(target)
+    if loopback is not None:
+        secret=manifest.get('controllerSecret')
+        if isinstance(secret,str) and secret:
+            headers['Authorization']='Bearer '+secret
+        c=http.client.HTTPConnection(loopback[0],loopback[1],timeout=2)
+    else:
+        c=IPC(target,manifest['uid'])
     try:
-        c.request(method,path,json.dumps(body) if body is not None else None,{'Content-Type':'application/json'})
+        c.request(method,path,json.dumps(body) if body is not None else None,headers)
         r=c.getresponse();b=r.read(16*1024*1024)
         if r.status not in (200,204):raise RuntimeError('core API status '+str(r.status))
         return json.loads(b) if b else {}
@@ -150,6 +195,118 @@ def _reset_ttys(tty_paths):
         except OSError:
             pass
 
+_DESCENDANT_EXCLUDE_PREFIXES=(
+    '/System/',
+    '/usr/libexec/',
+    '/usr/sbin/',
+    '/sbin/',
+    '/Library/Application Support/LocalRouteGuard/',
+    '/Library/Application Support/clash-verge-service/',
+    '/Library/SystemExtensions/',
+    '/Applications/Clash Verge.app/',
+    '/Applications/Clash Party.app/',
+    '/Applications/Mihomo Party.app/',
+    '/Applications/Clash Nyanpasu.app/',
+    '/Applications/FlClash.app/',
+    '/Applications/Santa.app/',
+)
+
+def _process_tree_meta():
+    """Return {pid: (ppid, uid)} for active processes; degrades safely to {} on failure."""
+    try:
+        out=cmd(['/bin/ps','-axo','pid=,ppid=,uid='],timeout=2,check=False).stdout
+    except Exception:
+        return {}
+    meta={}
+    for line in out.splitlines():
+        parts=line.split()
+        if len(parts)!=3:continue
+        try:
+            pid,ppid,uid=int(parts[0]),int(parts[1]),int(parts[2])
+        except ValueError:
+            continue
+        if pid>0:
+            meta[pid]=(ppid,uid)
+    return meta
+
+def _responsible_pid(pid):
+    if _RESPONSIBLE_PID is None:
+        return -1
+    try:
+        return int(_RESPONSIBLE_PID(int(pid)))
+    except Exception:
+        return -1
+
+def _self_ancestor_pids(meta):
+    ancestors={os.getpid()}
+    cur=os.getpid()
+    for _ in range(64):
+        info=meta.get(cur)
+        if not info:break
+        ppid=info[0]
+        if ppid<=1 or ppid in ancestors:break
+        ancestors.add(ppid)
+        cur=ppid
+    return ancestors
+
+def _is_killable_descendant(pid,path,uid,target_uid,protected_ancestors):
+    if pid<=1 or pid in protected_ancestors:
+        return False
+    if uid is not None:
+        if uid==0:return False
+        if target_uid is not None and uid!=target_uid:return False
+    if not path or '/线路保护.app/' in path:
+        return False
+    return not any(path.startswith(pref) for pref in _DESCENDANT_EXCLUDE_PREFIXES)
+
+def protected_descendants(root_pids,procs=None,m=None,meta=None):
+    """Find non-system child/grandchild and macOS-responsible background processes spawned by protected PIDs.
+
+    Catches orphaned MCP servers (node/python/uvx), private runtimes, and detached setsid helpers
+    whose executable path lies outside the protected app bundle so they cannot survive kill as orphans.
+    """
+    roots={int(p) for p in root_pids if int(p)>1}
+    if not roots:
+        return {}
+    procs=processes() if procs is None else procs
+    meta=_process_tree_meta() if meta is None else meta
+    target_uid=None
+    if isinstance(m,dict) and m.get('uid') is not None:
+        try:target_uid=int(m['uid'])
+        except (TypeError,ValueError):target_uid=None
+    ancestors=_self_ancestor_pids(meta)
+    children={}
+    for pid,(ppid,_) in meta.items():
+        if pid in procs:
+            children.setdefault(ppid,[]).append(pid)
+
+    desc={}
+    frontier=set(roots)
+    visited=set(roots)
+    while frontier:
+        nxt=set()
+        for parent in frontier:
+            for child in children.get(parent,()):
+                if child in visited:continue
+                visited.add(child)
+                path=procs.get(child,'')
+                uid=meta.get(child,(None,None))[1]
+                if _is_killable_descendant(child,path,uid,target_uid,ancestors):
+                    desc[child]=path
+                    nxt.add(child)
+        frontier=nxt
+
+    # Also catch double-forked / daemonized workers reparented to PID 1 while their responsible app still lives.
+    for pid,path in procs.items():
+        if pid in visited or pid in desc:
+            continue
+        uid=meta.get(pid,(None,None))[1]
+        if not _is_killable_descendant(pid,path,uid,target_uid,ancestors):
+            continue
+        if _responsible_pid(pid) in roots:
+            desc[pid]=path
+    return desc
+
 def protected_processes(m=None):
     from protected_apps import owning_app
     m=m or {}
@@ -157,25 +314,54 @@ def protected_processes(m=None):
 
 def stop_protected_apps(m=None):
     import signal
-    killed=[];touched_ttys=set();deadline=continuous()+5;zeros=0;first=True
+    killed=[];descendant_killed=[];touched_ttys=set();start=continuous();deadline=start+5;grace_until=start+0.8;zeros=0;termed=set()
+    tracked_descendants={};last_desc_scan=0.0;seen_roots=set()
     try:
-        # Main targets first; require a stable empty set, including respawned helpers & companion daemons.
+        # Snapshot descendant processes BEFORE sending SIGTERM so MCP servers, private runtimes,
+        # and detached setsid workers reparented to PID 1 are still tracked and cleaned up.
         while continuous()<deadline:
+            now=continuous()
             found=protected_processes(m)
-            if not found:
+            procs=processes() if (found or tracked_descendants) else {}
+            if tracked_descendants:
+                tracked_descendants={p:path for p,path in tracked_descendants.items() if p not in found and procs.get(p)==path}
+            root_set=set(found)|set(tracked_descendants)
+            if root_set and (not seen_roots or (root_set-seen_roots) or now-last_desc_scan>=0.3):
+                for dpid,dpath in protected_descendants(root_set,procs=procs,m=m).items():
+                    if dpid not in found:
+                        tracked_descendants[dpid]=dpath
+                seen_roots|=root_set|set(tracked_descendants)
+                last_desc_scan=now
+            active={**tracked_descendants,**found}
+            if not active:
                 zeros+=1
-                if zeros>=3:return {'signalled':sorted(set(killed)),'remaining':[],'stableZero':True}
+                if zeros>=3:return {'signalled':sorted(set(killed)),'descendantsSignalled':sorted(set(descendant_killed)),'remaining':[],'stableZero':True}
             else:
                 zeros=0
-                touched_ttys.update(_process_ttys(found.keys()))
+                touched_ttys.update(_process_ttys(active.keys()))
                 main_paths={a['executable'] for a in (m or {}).get('apps',[])} or {CHROME+'MacOS/Google Chrome'}
-                ordered=sorted(found.items(),key=lambda item:0 if item[1] in main_paths else 1)
+                def _kill_rank(item):
+                    pid,path=item
+                    if pid in found:
+                        return 0 if path in main_paths else 1
+                    return 2
+                ordered=sorted(active.items(),key=_kill_rank)
+                force_kill=now>=grace_until
                 for pid,path in ordered:
+                    if not force_kill and pid in termed:
+                        continue
                     if processes().get(pid)==path:
-                        try:os.kill(pid,signal.SIGTERM if first else signal.SIGKILL);killed.append(pid)
+                        try:
+                            os.kill(pid,signal.SIGKILL if force_kill else signal.SIGTERM)
+                            killed.append(pid)
+                            if pid in tracked_descendants:
+                                descendant_killed.append(pid)
+                            termed.add(pid)
                         except ProcessLookupError:pass
-            first=False;time.sleep(.15)
-        return {'signalled':sorted(set(killed)),'remaining':list(protected_processes(m)),'stableZero':False}
+            time.sleep(.1)
+        procs_end=processes()
+        rem_desc=[p for p,path in tracked_descendants.items() if procs_end.get(p)==path]
+        return {'signalled':sorted(set(killed)),'descendantsSignalled':sorted(set(descendant_killed)),'remaining':sorted(set(protected_processes(m))|set(rem_desc)),'stableZero':False}
     finally:
         if killed and touched_ttys:
             _reset_ttys(touched_ttys)

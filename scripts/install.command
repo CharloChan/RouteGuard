@@ -53,10 +53,29 @@ FRESH=0
 
 echo ""
 echo "1/3  同步并校验新版「线路保护.app」至 ~/Applications ..."
-# A prebuilt app is reused only if it was built from this folder: its checklist's install command
-# points at the folder it was built from (tools/source-root, sealed by the signature).
+# Rebuild whenever dist/ is absent, came from another folder, or any source file is newer than dist/manifest.json.
+NEED_BUILD=0
 if [[ ! -f "$PWD/dist/manifest.json" || ! -d "$PWD/dist/线路保护.app" \
-      || "$(/bin/cat "$PWD/dist/线路保护.app/Contents/Resources/tools/source-root" 2>/dev/null)" != "${PWD:A}" ]]; then
+      || ( -f "$PWD/dist/线路保护.app/Contents/Resources/tools/source-root" \
+           && "$(/bin/cat "$PWD/dist/线路保护.app/Contents/Resources/tools/source-root" 2>/dev/null)" != "${PWD:A}" ) ]]; then
+  NEED_BUILD=1
+elif ! /usr/bin/python3 -I - "$PWD" <<'PY'
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+manifest_mtime = (root / 'dist' / 'manifest.json').stat().st_mtime
+for folder in ('daemon', 'app', 'helpers', 'scripts'):
+    base = root / folder
+    if not base.is_dir():
+        continue
+    for path in base.rglob('*'):
+        if path.is_file() and '__pycache__' not in path.parts and path.stat().st_mtime > manifest_mtime:
+            raise SystemExit(1)
+PY
+then
+  NEED_BUILD=1
+fi
+if (( NEED_BUILD )); then
   /usr/bin/python3 -I "$PWD/scripts/build.py" --install-app
 else
   /usr/bin/python3 -I - "$PWD/dist/线路保护.app" "$HOME/Applications/线路保护.app" <<'PY'

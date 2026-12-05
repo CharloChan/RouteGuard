@@ -31,6 +31,7 @@ struct ProtectedApplication: Codable, Identifiable, Sendable, Equatable {
     var reason: String?
     var id: String { path }
     var isCLI: Bool { kind == "cli" }
+    var isHashLockedApp: Bool { !isCLI && teamID.isEmpty }
     var companionCount: Int { extraPrefixes?.count ?? 0 }
 }
 struct InspectTargetReply: Decodable, Sendable {
@@ -157,6 +158,7 @@ struct LiveSnapshot: Decodable, Sendable, Equatable {
     var recovery: RecoveryState?
     var frontEndpoint: String?
     var landingEndpoint: String?
+    var proxyClient: ProxyClientSummary?
     var configurationRevision: String?
     var protectedApps: [ProtectedApplication]?
     var frontNodeID: String?
@@ -188,12 +190,40 @@ struct LiveSnapshot: Decodable, Sendable, Equatable {
     var leaks: LeakEvidence?
     var events: [LiveEvent]?
 }
+struct ProxyClientSummary: Decodable, Equatable {
+    var id: String
+    var name: String
+    var controller: String
+    var originalConfig: String
+    var tun: String
+    var corePath: String?
+    var hasSecret: Bool?
+}
+struct ProxyClientCandidate: Decodable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var installed: Bool
+    var appPath: String
+    var running: Bool
+    var tunEnabled: Bool
+    var tunDevice: String
+    var controller: String
+    var originalConfig: String
+    var corePath: String
+    var ready: Bool
+    var reason: String
+    var active: Bool
+}
+struct ProxyClientsReply: Decodable {
+    var clients: [ProxyClientCandidate]
+    var current: ProxyClientSummary
+}
 enum GuardSocket {
     static func callRaw(_ action: String, payload suppliedPayload: Data? = nil) throws -> Data {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw NSError(domain: "Guard", code: 1) }
+        guard fd >= 0 else { throw NSError(domain: "Guard", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法创建本机通信连接"]) }
         defer { close(fd) }
-        var timeout = timeval(tv_sec: 55, tv_usec: 0)
+        var timeout = timeval(tv_sec: 125, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
         var noSignal: Int32 = 1
@@ -207,10 +237,11 @@ enum GuardSocket {
         guard getpeereid(fd, &uid, &gid) == 0, uid == 0 else { throw NSError(domain: "Guard", code: 3, userInfo: [NSLocalizedDescriptionKey: "后台身份未通过验证"]) }
         let payload = suppliedPayload ?? Data(("{\"action\":\"" + action + "\"}\n").utf8)
         let written = payload.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
-        guard written == payload.count else { throw NSError(domain: "Guard", code: 4) }
+        guard written == payload.count else { throw NSError(domain: "Guard", code: 4, userInfo: [NSLocalizedDescriptionKey: "发送控制指令到本机后台失败"]) }
         var data = Data(); var buf = [UInt8](repeating: 0, count: 16384)
-        while data.count < 2_097_152 {
+        while data.count < 4_194_304 {
             let n = Darwin.read(fd, &buf, buf.count)
+            if n < 0 && errno == EINTR { continue }
             guard n > 0 else { throw NSError(domain: "Guard", code: 5, userInfo: [NSLocalizedDescriptionKey: "后台未在时限内响应；保护状态未核实"]) }
             data.append(contentsOf: buf.prefix(n)); if data.contains(10) { break }
         }
@@ -352,11 +383,148 @@ final class InputActivityMonitor: @unchecked Sendable {
     @Published var searchRequest = 0
     /// A drawer another surface (menu bar, menus) asked the main window to show; consumed by the main window.
     @Published var drawerRequest: SanctuaryDrawer?
+    /// Incremented when another surface asks the main window to close any open drawer (e.g. ⌘1).
+    @Published var closeDrawerRequest = 0
+    /// Number of historical faults already acknowledged by opening the activity/faults drawer.
+    @Published var seenFaultCount: Int = {
+        let key = "guard.seenFaultCount"
+        return UserDefaults.standard.object(forKey: key) as? Int ?? -1
+    }()
+    private static let seenFaultCountKey = "guard.seenFaultCount"
+
+    /// Reference-type cache so computed geo/ASN lookups never re-query offline MMDB on every SwiftUI frame.
+    private final class GeoLookupCache {
+        var frontEndpoint: String?
+        var frontGeo: GeoCountryInfo?
+        var frontNetwork: (number: Int, organization: String)?
+        var exitIP: String?
+        var exitGeo: GeoCountryInfo?
+        var exitNetwork: (number: Int, organization: String)?
+    }
+    private let geoCache = GeoLookupCache()
     @Published var history: [LiveEvent] = []
     @Published var persistentFaults: [FaultSnapshot] = []
+    @Published var proxyClients: [ProxyClientCandidate] = []
+    @Published var loadingProxyClients = false
     /// Prerequisite checklist from the bundled preflight.py, the same check scripts/install.command runs.
     @Published var preflightReport: PreflightReport? = nil
+    @Published var installingBackend = false
+    @Published var backendInstallError = ""
     var preflightLoader: (@Sendable () async -> PreflightReport?)? = nil
+
+    static var bundledInstallerScriptURL: URL? {
+        Bundle.main.url(forResource: "install_bundled", withExtension: "py", subdirectory: "tools")
+    }
+    static var bundledPayloadURL: URL? {
+        Bundle.main.url(forResource: "backend", withExtension: "tar", subdirectory: "payload")
+    }
+    static var hasBundledBackendInstaller: Bool {
+        bundledInstallerScriptURL != nil && bundledPayloadURL != nil
+    }
+    static var isRunningFromDiskImage: Bool {
+        Bundle.main.bundlePath.hasPrefix("/Volumes/")
+    }
+
+    static func shellSingleQuoted(_ raw: String) -> String {
+        "'\(raw.replacingOccurrences(of: "'", with: "'\\''"))'"
+    }
+
+    static func appleScriptEscaped(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    static func bundledInstallAppleScript(installerPath: String, payloadPath: String, uid: uid_t) -> String {
+        let shell = "/usr/bin/python3 -I \(shellSingleQuoted(installerPath)) --user-uid \(uid) --payload \(shellSingleQuoted(payloadPath))"
+        return "do shell script \"\(appleScriptEscaped(shell))\" with administrator privileges with prompt \"线路保护需要管理员权限以安装或更新本机保护后台服务。\""
+    }
+
+    static func parseBackendInstallerError(status: Int32, stderr: String, stdout: String) -> String? {
+        if stderr.contains("(-128)") || stderr.localizedCaseInsensitiveContains("user canceled") || stderr.contains("用户已取消") {
+            return nil
+        }
+        let combined = [stderr, stdout].joined(separator: "\n")
+        let lines = combined
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for line in lines.reversed() {
+            var cleaned = line
+            if let range = cleaned.range(of: #" \(-?\d+\)$"#, options: .regularExpression) {
+                cleaned.removeSubrange(range)
+            }
+            if let range = cleaned.range(of: #"^\d+:\d+:\s*execution error:\s*"#, options: .regularExpression) {
+                cleaned.removeSubrange(range)
+            }
+            for prefix in ["RuntimeError:", "ValueError:", "SystemExit:"] {
+                if cleaned.hasPrefix(prefix) {
+                    cleaned = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            if !cleaned.isEmpty {
+                return cleaned
+            }
+        }
+        return "后台安装失败（退出码 \(status)）"
+    }
+
+    /// Runs the bundled root installer via native macOS administrator authorization dialog.
+    func installOrUpgradeBackend() {
+        guard !installingBackend else { return }
+        guard let installerURL = Self.bundledInstallerScriptURL, let payloadURL = Self.bundledPayloadURL else {
+            backendInstallError = "当前应用包未内置后台安装组件"
+            return
+        }
+        let wasConnected = connected
+        let uid = getuid()
+        let script = Self.bundledInstallAppleScript(installerPath: installerURL.path, payloadPath: payloadURL.path, uid: uid)
+        installingBackend = true
+        backendInstallError = ""
+        error = ""
+
+        Task {
+            let outcome = await Task.detached { () -> (status: Int32, stdout: String, stderr: String) in
+                let process = Process()
+                let stdinPipe = Pipe()
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = ["-"]
+                process.standardInput = stdinPipe
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+                do {
+                    try process.run()
+                } catch {
+                    return (-1, "", error.localizedDescription)
+                }
+                if let data = script.data(using: .utf8) {
+                    stdinPipe.fileHandleForWriting.write(data)
+                }
+                try? stdinPipe.fileHandleForWriting.close()
+                let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                return (
+                    process.terminationStatus,
+                    String(data: outData, encoding: .utf8) ?? "",
+                    String(data: errData, encoding: .utf8) ?? ""
+                )
+            }.value
+
+            installingBackend = false
+            if outcome.status == 0 {
+                backendInstallError = ""
+                await refresh()
+                refreshPreflight()
+                showToast(wasConnected ? "后台保护服务已更新" : "后台保护服务已安装")
+            } else if let message = Self.parseBackendInstallerError(status: outcome.status, stderr: outcome.stderr, stdout: outcome.stdout) {
+                backendInstallError = message
+                error = message
+            }
+        }
+    }
     /// Runs Contents/Resources/tools/preflight.py --json. A run that fails is logged and leaves the last
     /// report in place; it never reports the machine as ready.
     static func bundledPreflight() async -> PreflightReport? {
@@ -448,7 +616,7 @@ final class InputActivityMonitor: @unchecked Sendable {
     var busy: Bool { operation != nil }
     var phase: String { connected ? snapshot?.phase ?? "UNKNOWN" : "UNAVAILABLE" }
     /// The backend built from the same source as this app; `tests/test_preflight.py` keeps it equal to the daemon's.
-    static let backendRevision = 49
+    static let backendRevision = 50
     /// Any revision of this backend: enough to pause it safely and to show its state.
     var supported: Bool { connected && snapshot?.recoveryRevision != nil }
     /// App and backend are installed together, so one revision match covers every capability.
@@ -512,12 +680,141 @@ final class InputActivityMonitor: @unchecked Sendable {
         NSPasteboard.general.setString(ip, forType: .string)
         // Confirmation is shown where the click happened (the copy icon turns into a check), not as a toast.
     }
-    /// Countries of the saved hops, looked up from the real front-server and exit IPs the backend reports.
-    var frontGeo: GeoCountryInfo? { GuardGeoEngine.locate(ip: GuardGeoEngine.host(of: snapshot?.frontEndpoint)) }
-    var exitGeo: GeoCountryInfo? { GuardGeoEngine.locate(ip: snapshot?.expectedIP) }
-    /// Network owners of the saved front server and exit (offline ASN.mmdb), e.g. "Cox Communications Inc.".
-    var frontNetwork: (number: Int, organization: String)? { GuardGeoEngine.host(of: snapshot?.frontEndpoint).flatMap { OfflineMMDBReader.asn.lookupASN(ipv4: $0) } }
-    var exitNetwork: (number: Int, organization: String)? { snapshot?.expectedIP.flatMap { OfflineMMDBReader.asn.lookupASN(ipv4: $0) } }
+    /// Countries of the saved hops, cached per endpoint/IP so hover redraws never re-query MMDB.
+    var frontGeo: GeoCountryInfo? {
+        let ep = snapshot?.frontEndpoint
+        if geoCache.frontEndpoint != ep {
+            geoCache.frontEndpoint = ep
+            let host = GuardGeoEngine.host(of: ep)
+            geoCache.frontGeo = GuardGeoEngine.locate(ip: host)
+            geoCache.frontNetwork = host.flatMap { OfflineMMDBReader.asn.lookupASN(ipv4: $0) }
+        }
+        return geoCache.frontGeo
+    }
+    var exitGeo: GeoCountryInfo? {
+        let ip = snapshot?.expectedIP
+        if geoCache.exitIP != ip {
+            geoCache.exitIP = ip
+            geoCache.exitGeo = GuardGeoEngine.locate(ip: ip)
+            geoCache.exitNetwork = ip.flatMap { OfflineMMDBReader.asn.lookupASN(ipv4: $0) }
+        }
+        return geoCache.exitGeo
+    }
+    /// Network owners of the saved front server and exit (offline ASN.mmdb), cached per endpoint/IP.
+    var frontNetwork: (number: Int, organization: String)? {
+        _ = frontGeo
+        return geoCache.frontNetwork
+    }
+    var exitNetwork: (number: Int, organization: String)? {
+        _ = exitGeo
+        return geoCache.exitNetwork
+    }
+    /// Active proxy client name (falls back cleanly when backend omits summary).
+    var activeProxyName: String {
+        let name = snapshot?.proxyClient?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "代理客户端" : name
+    }
+    /// True when the system is actively blocking, cooling down, locked after a fault, or waiting to recover.
+    var isFaultOrRecoveryPhase: Bool {
+        ["BLOCKED", "COOLDOWN", "ERROR", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "RESTORING", "ORDINARY_LOCKED"].contains(phase)
+    }
+    var isWaitingRecoveryPhase: Bool {
+        ["WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "RESTORING"].contains(phase)
+    }
+    /// Unified concise status title covering all 15 daemon phases for main window FMA pill and menu bar header.
+    var compactStatusTitle: String {
+        if !connected { return "未连接" }
+        if operation == "arm" || ["CHECKING", "BROWSER_CHECKING"].contains(phase) { return "自检中" }
+        if ["WAKE_CHECKING", "WAKE_BROWSER_CHECKING"].contains(phase) { return "唤醒复检" }
+        switch phase {
+        case "GUARDED": return "保护中"
+        case "PAUSED": return "待命"
+        case "SLEEP_HOLD": return networkHold ? "网络冻结" : "休眠冻结"
+        case "ORDINARY_LOCKED": return "应用已锁定"
+        case "COOLDOWN": return "断网冷却"
+        case "WAITING_FOR_CORE": return "等待核心"
+        case "WAITING_FOR_NETWORK": return "等待联网"
+        case "RESTORING": return "恢复联网中"
+        case "BLOCKED": return "断网阻断"
+        case "ERROR": return "保护异常"
+        default: return "状态未核实"
+        }
+    }
+    /// Honest status line for PassportAboutView bottom strip (never falsely reports ready during faults/locks).
+    var aboutStatusSubtitle: String {
+        guard connected else { return "请检查系统 LaunchDaemon 状态" }
+        if !dailyReady { return "后台版本待更新" }
+        switch phase {
+        case "GUARDED": return "保护运行中"
+        case "PAUSED": return "保护已就绪"
+        case "CHECKING", "BROWSER_CHECKING", "WAKE_CHECKING", "WAKE_BROWSER_CHECKING":
+            return "正在执行自检"
+        case "SLEEP_HOLD":
+            return networkHold ? "网络变化冻结中" : "休眠冻结中"
+        case "ORDINARY_LOCKED":
+            return "故障后应用已锁定"
+        case "COOLDOWN", "BLOCKED", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "RESTORING", "ERROR":
+            return compactStatusTitle
+        default:
+            return "状态未核实"
+        }
+    }
+    /// Readable fault reason surfaced on main window and menu bar during fault/recovery/locked phases.
+    var activeFaultSummary: String? {
+        guard isFaultOrRecoveryPhase else { return nil }
+        if let raw = snapshot?.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return readableReason(raw)
+        }
+        if let raw = snapshot?.error?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return readableReason(raw)
+        }
+        if let latest = persistentFaults.first?.reason.trimmingCharacters(in: .whitespacesAndNewlines), !latest.isEmpty {
+            return readableReason(latest)
+        }
+        return nil
+    }
+    /// Orange alert dot on top bar only lights up during an active fault/lock OR when new unread faults occurred.
+    var hasUnreadFaults: Bool {
+        if isFaultOrRecoveryPhase { return true }
+        let count = snapshot?.faultHistoryCount ?? 0
+        guard count > 0 else { return false }
+        if seenFaultCount < 0 { return false }
+        return count > seenFaultCount
+    }
+    func markFaultsSeen() {
+        let count = max(0, snapshot?.faultHistoryCount ?? 0)
+        if seenFaultCount != count {
+            seenFaultCount = count
+            UserDefaults.standard.set(count, forKey: Self.seenFaultCountKey)
+        }
+    }
+    /// Single-source navigation trigger used by menus, keyboard shortcuts, and menu bar popover.
+    func navigateToSection(_ section: GuardSection) {
+        page = section
+        switch section {
+        case .protection:
+            drawerRequest = nil
+            closeDrawerRequest += 1
+        case .routes:
+            drawerRequest = .route
+        case .applications:
+            drawerRequest = .apps
+        case .activity:
+            drawerRequest = .activity
+        }
+    }
+    /// Cycles saved presets based on current draft selection (used consistently by main window and menu bar).
+    @discardableResult
+    func cycleDraftPreset(_ delta: Int) -> RoutePreset? {
+        guard presets.count > 1, phase == "PAUSED", !editingLocked, catalog != nil else { return nil }
+        let fID = initializedDraft ? draft.frontID : (snapshot?.frontNodeID ?? "")
+        let lID = initializedDraft ? draft.landingID : (snapshot?.landingNodeID ?? "")
+        let idx = presets.firstIndex { $0.frontID == fID && $0.landingID == lID } ?? 0
+        let next = (idx + delta + presets.count) % presets.count
+        let chosen = presets[next]
+        applyPreset(chosen)
+        return chosen
+    }
     /// How long protection has been continuously on, e.g. "14 分钟", "2 小时 14 分", "3 天 2 小时"; nil when not guarded.
     func protectedDurationText(at now: Date = Date()) -> String? {
         guard phase == "GUARDED", let since = snapshot?.guardedSince else { return nil }
@@ -540,6 +837,9 @@ final class InputActivityMonitor: @unchecked Sendable {
         var out: [String] = []
         for host in (app.declaredDomains ?? []) + (snapshot?.learnedDomains?[app.path] ?? []) where !out.contains(host) { out.append(host) }
         return out
+    }
+    func learnedDomains(for app: ProtectedApplication) -> [String] {
+        snapshot?.learnedDomains?[app.path] ?? []
     }
     var dirty: Bool { initializedDraft && draft != savedDraft }
     var candidateState: String { snapshot?.candidate?.state ?? "none" }
@@ -594,7 +894,7 @@ final class InputActivityMonitor: @unchecked Sendable {
             let raw = try await Task.detached { try GuardSocket.callRaw("configuration-inspect-target", payload: body) }.value
             let reply = try JSONDecoder().decode(InspectTargetReply.self, from: raw)
             if let message = reply.error, !message.isEmpty {
-                error = message
+                error = readableReason(message)
                 return
             }
             guard let target = reply.target else {
@@ -610,7 +910,8 @@ final class InputActivityMonitor: @unchecked Sendable {
                 return
             }
             draft.apps.insert(target.path)
-            notice = "已添加命令行工具 \(target.name)，点击下方“检查并保存”生效。"
+            notice = "已添加命令行工具 \(target.name)，点击下方「检查配置」核验生效。"
+            showToast("已添加 \(target.name)，请点击检查配置生效")
         } catch {
             self.error = "添加 CLI 失败：\(error.localizedDescription)"
         }
@@ -648,17 +949,23 @@ final class InputActivityMonitor: @unchecked Sendable {
         }
         let events = history + (value.events ?? [])
         history = Array(Dictionary(events.map { ($0.id, $0) }, uniquingKeysWith: { _, newest in newest }).values.sorted { $0.at < $1.at }.suffix(200))
+        if seenFaultCount < 0, let count = value.faultHistoryCount {
+            let initialSeen = ["BLOCKED", "COOLDOWN", "ERROR", "ORDINARY_LOCKED", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "RESTORING"].contains(value.phase) ? max(0, count - 1) : count
+            seenFaultCount = initialSeen
+            UserDefaults.standard.set(initialSeen, forKey: Self.seenFaultCountKey)
+        }
         if let c = value.candidate, c.state == "ready", c.token != observedCandidate {
             observedCandidate = c.token; showReview = true
         }
     }
     func refresh() async {
-        guard !polling, !busy else { return }; polling = true
+        let allowProgressPoll = (operation == "arm" || operation == "recheck")
+        guard !polling, (!busy || allowProgressPoll) else { return }; polling = true
         let generation = sequence
         defer { polling = false }
         do {
             let value = try await send("status", nil)
-            guard generation == sequence && !busy else { return }
+            guard generation == sequence && (!busy || operation == "arm" || operation == "recheck") else { return }
             receive(value)
         } catch {
             guard generation == sequence && !busy else { return }
@@ -671,10 +978,12 @@ final class InputActivityMonitor: @unchecked Sendable {
             "arm", "pause", "recheck",
             "configuration-catalog", "configuration-probe", "configuration-commit", "configuration-cancel",
             "set-idle-exit", "set-keep-awake", "set-cooldown-seconds", "preset-save", "preset-delete",
+            "domain-remove", "domain-clear", "proxy-select",
         ].contains(action) else { return }
         if action == "arm" && !canArm { error = "请先保存或撤销修改，并确认后台可用。"; return }
         if action == "pause" && !canPause { return }
         if action == "recheck" && phase != "GUARDED" { return }
+        if (action == "domain-remove" || action == "domain-clear" || action == "proxy-select") && (phase != "PAUSED" || editingLocked) { return }
         if action == "configuration-probe" && !canProbe { error = validationMessage ?? "当前不能检查配置"; return }
         if action == "configuration-commit" && !canCommit { error = "检查结果已失效，请重新检查。"; return }
         let payload: Data
@@ -685,10 +994,11 @@ final class InputActivityMonitor: @unchecked Sendable {
             defer { operation = nil }
             do {
                 let value = try await send(action, payload)
+                sequence += 1
                 receive(value)
                 if let rawErr = value.error, !rawErr.isEmpty {
                     if action == "set-cooldown-seconds" && rawErr.contains("unexpected request parameters") {
-                        error = "本机后台待同步，请先运行 install.command 后生效"
+                        error = "本机后台版本待更新，请点击「更新后台」后生效"
                     } else {
                         error = rawErr
                     }
@@ -703,12 +1013,15 @@ final class InputActivityMonitor: @unchecked Sendable {
                     if action == "preset-save" { notice = "已收藏当前方案"; showToast("已收藏当前方案") }
                     if action == "preset-delete" { notice = "已删除方案"; showToast("已移除收藏方案") }
                     if action == "recheck" { notice = "手动复检通过"; showToast("即时复检全部通过") }
+                    if action == "proxy-select" { notice = "已切换对接代理核心"; showToast("已切换对接代理核心") }
                     if action == "set-keep-awake" {
                         showToast(value.keepAwake == true ? "已开启保护中防休眠" : "已关闭保护中防休眠")
                     }
                     if action == "set-cooldown-seconds", let sec = value.cooldownSeconds {
                         showToast("故障冷却时长已设为 \(sec) 秒")
                     }
+                    if action == "domain-remove" { showToast("已移除该已学网域") }
+                    if action == "domain-clear" { showToast("已清空已学网域") }
                 }
             } catch {
                 let ns = error as NSError
@@ -719,6 +1032,16 @@ final class InputActivityMonitor: @unchecked Sendable {
                 showReview = false
             }
         }
+    }
+    func removeLearnedDomain(app: String, host: String) {
+        guard !editingLocked, phase == "PAUSED" else { return }
+        perform("domain-remove", parameters: ["app": app, "host": host])
+    }
+    func clearLearnedDomains(app: String? = nil) {
+        guard !editingLocked, phase == "PAUSED" else { return }
+        var params: [String: Any] = [:]
+        if let app { params["app"] = app }
+        perform("domain-clear", parameters: params)
     }
     var presets: [RoutePreset] { snapshot?.presets ?? [] }
     func applyPreset(_ preset: RoutePreset) {
@@ -766,6 +1089,26 @@ final class InputActivityMonitor: @unchecked Sendable {
         } catch {
             self.error = "读取历史故障失败：\(error.localizedDescription)"
         }
+    }
+    func loadProxyClients() async {
+        guard connected else { return }
+        loadingProxyClients = true
+        defer { loadingProxyClients = false }
+        do {
+            let data = try await Task.detached { try GuardSocket.callRaw("proxy-clients") }.value
+            let reply = try JSONDecoder().decode(ProxyClientsReply.self, from: data)
+            proxyClients = reply.clients
+        } catch {
+            self.error = "扫描代理核心失败：\(error.localizedDescription)"
+        }
+    }
+    func selectProxyClient(id: String, controller: String? = nil, originalConfig: String? = nil, secret: String? = nil) {
+        guard connected, phase == "PAUSED", !showsBusy else { return }
+        var params: [String: Any] = ["clientID": id]
+        if let controller, !controller.isEmpty { params["controller"] = controller }
+        if let originalConfig, !originalConfig.isEmpty { params["originalConfig"] = originalConfig }
+        if let secret, !secret.isEmpty { params["secret"] = secret }
+        perform("proxy-select", parameters: params)
     }
     func exportDiagnostics() async throws -> Data {
         let raw = try await Task.detached { try GuardSocket.callRaw("export-diagnostics") }.value
@@ -852,13 +1195,13 @@ final class InputActivityMonitor: @unchecked Sendable {
         if !connected { return "无法确认当前保护状态" }
         if operation == "arm" || operation == "pause" { return "等待后台确认" }
         switch phase {
-        case "PAUSED": return "沿用当前 Clash，应用可自由联网"
+        case "PAUSED": return "沿用当前\(activeProxyName)，应用可自由联网"
         case "GUARDED": return "固定出口 · 所选应用"
         case "BROWSER_CHECKING": return "自检通过后恢复应用联网"
         case "WAKE_BROWSER_CHECKING": return "保留窗口，浏览器复检通过后恢复访问"
         case "COOLDOWN": return cooldownDuration.map { "应用退出并锁定后等待 \($0) 秒恢复联网" } ?? "等待后台确认恢复时长"
         case "ORDINARY_LOCKED": return "应用仍锁定，重新检查后才能启动"
-        case "RESTORING": return "正在恢复 Clash 配置，应用仍锁定"
+        case "RESTORING": return "正在恢复\(activeProxyName)配置，应用仍锁定"
         case "WAITING_FOR_CORE": return "倒计时已结束；核心就绪前保持断网和应用锁"
         case "WAITING_FOR_NETWORK": return "等待地址、路由和系统 DNS 配置；保持断网和应用锁"
         case "SLEEP_HOLD": return networkHold ? "保留应用，网络就绪后复检" : "保留应用，完整唤醒后复检"
@@ -873,7 +1216,7 @@ final class InputActivityMonitor: @unchecked Sendable {
         return check.status
     }
     var healthChecks: [HealthCheck] {
-        snapshot?.checks ?? [("main-core","Clash 核心响应"),("core","固定链路核心"),("tun","TUN 与系统路由"),("chain","前置 → 落地绑定"),("exit","最终出口 IP"),("dns","线路 DNS 解析"),("dns-leak","直连 DNS 探针"),("ipv6-leak","直连 IPv6 探针"),("udp","应用 UDP 防护"),("launch","启动拦截组件"),("firewall","防火墙"),("power","后台与睡眠保护"),("webrtc","浏览器 WebRTC 验收")].map {
+        snapshot?.checks ?? [("main-core","代理客户端响应"),("core","固定链路核心"),("tun","TUN 与系统路由"),("chain","前置 → 落地绑定"),("exit","最终出口 IP"),("dns","线路 DNS 解析"),("dns-leak","直连 DNS 探针"),("ipv6-leak","直连 IPv6 探针"),("udp","应用 UDP 防护"),("launch","启动拦截组件"),("firewall","防火墙"),("power","后台与睡眠保护"),("webrtc","浏览器 WebRTC 验收")].map {
             HealthCheck(id: $0.0, title: $0.1, status: "unknown", detail: "当前后台尚未提供分项证据", evidence: [])
         }
     }
@@ -937,6 +1280,13 @@ func readableReason(_ reason: String) -> String {
         "Service-domain connections opened before activation did not drain": "启用前建立的服务连接未能关闭",
         "CDP WebSocket upgrade rejected": "独立 Chrome 调试连接被拒绝",
         "CDP WebSocket accept mismatch": "独立 Chrome 调试连接校验失败",
+        "monitor-lease-expired": "后台响应超时（睡眠守护已触发断网保护）",
+        "sleep": "系统休眠触发保护",
+        "DNS failed": "线路 DNS 解析失败",
+        "protected DNS failed": "加密线路 DNS 请求失败",
+        "no public A record; IPv6 fallback prohibited": "目标缺少公网 IPv4 记录（已禁止回退 IPv6）",
+        "受保护应用 respawned; restoration refused": "恢复前检测到受保护应用重新启动，已拒绝放行",
+        "受保护应用 running immediately before restore": "恢复前检测到受保护应用仍在运行，已拒绝放行",
     ]
     if let text = exact[reason] { return text }
     let withDetail: [(prefix: String, text: String)] = [
@@ -945,6 +1295,7 @@ func readableReason(_ reason: String) -> String {
         ("uid-dropped leak probe failed: ", "绕行检测失败"),
         ("execution was not denied by the kernel", "应用启动未被系统拦截"),
         ("kernel termination has no fresh Santa DENY event", "未收到 Santa 的拦截记录"),
+        ("Application effective execution decision is not BLOCK: ", "应用启动未被拦截"),
     ]
     for item in withDetail where reason.hasPrefix(item.prefix) {
         let detail = reason.dropFirst(item.prefix.count).trimmingCharacters(in: .whitespaces)
@@ -956,7 +1307,7 @@ func eventName(_ name: String) -> String {
     [
         "BROWSER_RESTRICTED_CHECK_STARTED":"独立 Chrome 启动自检",
         "NETWORK_RELEASED_CONFIGURATION_PENDING":"网络已放行，正在恢复配置",
-        "ORIGINAL_CONFIGURATION_RESTORED":"Clash 配置已恢复",
+        "ORIGINAL_CONFIGURATION_RESTORED":"代理配置已恢复",
         "RESTORE_FAILED_NETWORK_REBLOCKED":"恢复失败，已重新阻断",
         "ORDINARY_RELEASED_APPS_LOCKED":"阻断已解除，应用仍锁定",
         "ORDINARY_CONNECTIVITY_CHECKED":"普通联网验证已完成",
@@ -970,7 +1321,24 @@ func eventName(_ name: String) -> String {
         "ALL_CHECKS_PASSED":"保护已启用",
         "WAKE_RECHECK_STARTED":"开始唤醒复检",
         "WAKE_RECHECK_PASSED":"唤醒复检通过",
+        "WAKE_BROWSER_CHECK_SKIPPED":"唤醒后跳过浏览器自检",
         "SLEEP_HELD_APPS_FROZEN":"睡眠保护，保留应用窗口",
+        "NETWORK_HELD_APPS_FROZEN":"网络变化，已冻结应用等待复检",
+        "HOLD_NETWORK_POLICY_UPDATED":"冻结期间已更新网络策略",
+        "INTERFACE_FOLLOWED":"物理出口接口已同步切换",
+        "INTERFACE_MOVED":"检测到默认出口接口变更",
+        "EXIT_PROBE_TIMEOUT_REVERIFY":"出口探测超时，正在二次复核",
+        "LEAK_PROBE_REVERIFIED":"绕行探针超时复核通过",
+        "RECOVERY_WAITING_FOR_NETWORK":"冷却完成，等待物理网络就绪",
+        "RECOVERY_NETWORK_POLICY_UPDATED":"恢复等待期间已更新网络策略",
+        "RECOVERY_NETWORK_READY":"物理网络已就绪",
+        "RECOVERY_WAITING_FOR_CORE":"等待代理客户端核心启动",
+        "RECOVERY_CORE_READY":"代理客户端核心已就绪",
+        "RECOVERY_PREREQUISITE_FAILED":"恢复前置条件校验失败",
+        "RECOVERY_STOPPED_NO_RETRY":"恢复已停止，等待人工介入",
+        "TRIP_PF_BLOCK_FAILED":"紧急阻断防火墙规则写入失败",
+        "EVENT_KEPT_IN_PHASE":"已记录事件并维持当前阶段",
+        "FAILURE_UNVERIFIED":"故障后安全态待核验",
         "BLOCKED_THEN_LOCKED_AND_CLOSED":"已断网并退出应用",
         "ORDINARY_RESTORED_APPS_LOCKED":"联网恢复，应用仍锁定",
         "PAUSED_AND_RESTORED":"保护已暂停",
@@ -981,12 +1349,16 @@ func eventName(_ name: String) -> String {
         "TRANSIENT_PROBE_RECOVERED":"冻结复核通过，已恢复应用",
         "DNS_REFRESH_FAILED":"DNS 刷新未完成，下一轮出口检测判定",
         "BROWSER_CHECK_REVERIFY":"Chrome 自检未完成，正在复核",
-        "CONFIGURATION_REBASED":"已按最新 Clash 配置更新分流规则",
+        "CONFIGURATION_REBASED":"已按最新代理配置更新分流规则",
         "MANUAL_RECHECK_PASSED":"手动复检通过",
         "COOLDOWN_SECONDS_UPDATED":"已更新冷却时长",
         "IDLE_EXIT_UPDATED":"已更新闲置自动退出",
         "KEEP_AWAKE_UPDATED":"已更新保护中防休眠设置",
         "COMPANION_RULES_REFRESHED":"已刷新辅助程序规则",
+        "APP_UPDATED_ON_STOP_REPREPARED":"检测到应用退出时更新，已重新核验并更新拦截规则",
+        "DOMAIN_REMOVED":"已移除单条已学网域",
+        "DOMAINS_CLEARED":"已清空已学网域",
+        "PROXY_CLIENT_UPDATED":"已切换对接代理核心",
         "PRESET_SAVED":"已收藏保护方案",
         "PRESET_DELETED":"已移除收藏方案",
     ][name] ?? name

@@ -46,6 +46,22 @@ class DelegateTests(unittest.TestCase):
         self.assertEqual(owners[('*', '5353')], APP)
         self.assertEqual(owners[('fe80::1', '123')], '/Applications/Y.app')
 
+    def test_lsof_timeout_retries_once_with_longer_budget(self):
+        import subprocess
+        out = 'p20\nf73\nn198.18.0.1:59096->198.18.0.32:443\n'
+        calls = []
+
+        def fake_cmd(args, timeout=5, check=False):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return Mock(stdout=out)
+
+        with patch('delegates.cmd', side_effect=fake_cmd):
+            owners = delegates.socket_owners({20: APP})
+        self.assertEqual(calls, [5, 8])
+        self.assertEqual(owners[('198.18.0.1', '59096')], APP)
+
 
 class LearnerTests(unittest.TestCase):
     def learner(self, d):
@@ -54,17 +70,52 @@ class LearnerTests(unittest.TestCase):
     def test_exclusive_hosts_apply_and_shared_hosts_never_do(self):
         with tempfile.TemporaryDirectory() as d:
             l = self.learner(d)
-            sockets = {('198.18.0.1', '7'): APP}
+            sockets = {
+                ('198.18.0.1', '7'): APP,
+                ('198.18.0.1', '8'): APP,
+                ('198.18.0.1', '9'): APP,
+                ('198.18.0.1', '10'): APP,
+            }
             l.observe([
-                conn('chatgpt.com', APP + '/Contents/MacOS/X'),
-                conn('auth.openai.com', WEBKIT, port='7'),        # delegate flow, attributed by socket
-                conn('www.google.com', APP + '/Contents/MacOS/X'),
+                conn('chatgpt.com', APP + '/Contents/MacOS/X'),     # app own process: already routed by path, never learned
+                conn('auth.openai.com', WEBKIT, port='7'),          # delegate flow, attributed by socket
+                conn('www.google.com', WEBKIT, port='8'),           # shared with Chrome
                 conn('www.google.com', '/Applications/Chrome.app/Contents/MacOS/Chrome'),
-                conn('google.com', APP + '/Contents/MacOS/X'),     # would cover www.google.com: shared
-                conn('198.18.0.40', APP + '/Contents/MacOS/X'),    # not a hostname
+                conn('google.com', WEBKIT, port='9'),               # would cover www.google.com: shared
+                conn('198.18.0.40', WEBKIT, port='10'),             # not a hostname
             ], M, sockets)
-            self.assertEqual(set(l.exclusive(APP)), {'chatgpt.com', 'auth.openai.com'})
+            self.assertEqual(set(l.exclusive(APP)), {'auth.openai.com'})
             self.assertEqual(DomainLearner(Path(d) / 'learned.json').exclusive(APP), l.exclusive(APP))
+
+    def test_v1_to_v2_migration_purges_polluted_app_domains_and_keeps_shared(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'learned.json'
+            now = time.time()
+            p.write_text(json.dumps({
+                'apps': {APP: {'pass.jd.com': now, 'auth.openai.com': now}},
+                'shared': {'www.google.com': now},
+            }))
+            l = DomainLearner(p)
+            self.assertEqual(l.exclusive(APP), [])
+            self.assertIn('www.google.com', l.shared)
+            saved = json.loads(p.read_text())
+            self.assertEqual(saved['version'], 2)
+            self.assertEqual(saved['apps'], {})
+
+    def test_remove_and_clear_dismiss_learned_domains(self):
+        with tempfile.TemporaryDirectory() as d:
+            l = self.learner(d)
+            l.record(APP, 'auth.openai.com')
+            l.record(APP, 'login.example.com')
+            self.assertEqual(set(l.exclusive(APP)), {'auth.openai.com', 'login.example.com'})
+            self.assertTrue(l.remove(APP, 'auth.openai.com'))
+            self.assertEqual(l.exclusive(APP), ['login.example.com'])
+            # Dismissed host is not re-learned on subsequent observation
+            l.record(APP, 'auth.openai.com')
+            self.assertEqual(l.exclusive(APP), ['login.example.com'])
+            # Clear removes remaining entries for app
+            l.clear(APP)
+            self.assertEqual(l.exclusive(APP), [])
 
     def test_cached_classification_follows_new_observations(self):
         with tempfile.TemporaryDirectory() as d:
@@ -99,7 +150,7 @@ class LearnerTests(unittest.TestCase):
             l = self.learner(d)
             now = time.time()
             l.record(APP, 'old.example.com', now - RETENTION_SECONDS - 1)
-            l.observe([conn('new.example.com', APP + '/Contents/MacOS/X')], M, {}, now)
+            l.observe([conn('new.example.com', WEBKIT, port='5000')], M, {('198.18.0.1', '5000'): APP}, now)
             self.assertEqual(l.exclusive(APP), ['new.example.com'])
 
     def test_damaged_file_is_reported_not_hidden(self):
@@ -130,6 +181,17 @@ class RuleSourceTests(unittest.TestCase):
         saved = bundle['manifest']['apps'][0]
         self.assertEqual((saved['declaredDomains'], saved['learnedDomains']), (['chatgpt.com'], ['auth.openai.com']))
         self.assertEqual(bundle['overlay']['rules'][: len(priority_rule_lines(bundle['manifest']))], priority_rule_lines(bundle['manifest']))
+
+    def test_domain_only_refresh_skips_expensive_binary_inventory(self):
+        f = fixtures.ConfigurationTests()
+        app = {**M['apps'][0], 'kind': 'app', 'bundleID': 'b', 'teamID': 'T', 'executable': APP + '/Contents/MacOS/X'}
+        bundle = c.build_bundle(f.manifest(), f.source(), f.node('Front'), f.node('Exit'), [app], '1.1.1.1', '8.8.8.8', {'tun': {'enable': True, 'device': 'utun9'}}, 'en0')
+        bundle['manifest'].update(originalConfig='/c.yaml', originalHash='h')
+        with patch('configuration.inspect_app', return_value=app), patch('configuration.read_yaml', return_value=(f.source()['original'], 'h')), patch(
+            'configuration.inventory', side_effect=AssertionError('domain-only refresh must not re-hash binaries')
+        ):
+            self.assertTrue(c.refresh_bundle(bundle, {APP: ['auth.openai.com']}))
+        self.assertEqual(bundle['manifest']['apps'][0]['learnedDomains'], ['auth.openai.com'])
 
 
 class DelegateEnforcementTests(unittest.TestCase):
@@ -218,6 +280,23 @@ class LearningScheduleTests(unittest.TestCase):
         with patch('resident.continuous', return_value=2.0):
             r.poll_domain_learning()
         self.assertNotIn('learningError', r.state)
+
+    def test_domain_remove_and_clear_ipc_require_paused(self):
+        r = make_resident(self)
+        r.m = M
+        r.state = {'phase': 'PAUSED'}
+        r.learner.record(APP, 'auth.openai.com')
+        r.learner.record(APP, 'login.example.com')
+        r.align_saved_configuration = Mock()
+        r.emit = Mock()
+        r.action({'action': 'domain-remove', 'app': APP, 'host': 'auth.openai.com'})
+        self.assertEqual(r.learner.exclusive(APP), ['login.example.com'])
+        r.align_saved_configuration.assert_called_once()
+        r.action({'action': 'domain-clear', 'app': APP})
+        self.assertEqual(r.learner.exclusive(APP), [])
+        r.state['phase'] = 'GUARDED'
+        with self.assertRaisesRegex(RuntimeError, '暂停'):
+            r.action({'action': 'domain-clear', 'app': APP})
 
 
 

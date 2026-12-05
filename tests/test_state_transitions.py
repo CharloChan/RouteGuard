@@ -142,7 +142,7 @@ class OrdinaryLockedTests(unittest.TestCase):
         r.restoration_ready = Mock(return_value=True)
         r.release_and_restore = Mock()
         r.verify_ordinary_connectivity = Mock()
-        with patch('resident.protected_processes', side_effect=[{10: '/Applications/A.app/Contents/MacOS/A'}, {}]), patch(
+        with patch('resident.protected_processes', side_effect=[{10: '/Applications/A.app/Contents/MacOS/A'}, {}, {}]), patch(
             'resident.stop_protected_apps', return_value={'stableZero': True}
         ), patch('resident.transition'), patch('resident.continuous', return_value=100.0):
             self.assertTrue(r.handle_locked_launch(ordinary=True))

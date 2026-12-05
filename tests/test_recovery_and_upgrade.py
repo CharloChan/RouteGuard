@@ -98,6 +98,40 @@ class RecoveryAndUpgradeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'reviewed payload changed'):
                 upgrade_resident.load_verified_payload(manifest_path, daemon_dir, dist_dir)
 
+    def test_emergency_recover_and_uninstall_support_bundled_tools_and_root_dir(self):
+        repo = Path(__file__).resolve().parent.parent
+        recover_sh = (repo / 'scripts' / 'emergency_recover.command').read_text()
+        self.assertIn("sudo /bin/test -f '/Library/Application Support/LocalRouteGuard/recovery.py'", recover_sh)
+        self.assertIn('$HERE/daemon/recovery.py', recover_sh)
+        uninstall_py = (repo / 'scripts' / 'uninstall.py').read_text()
+        self.assertIn("HERE / 'daemon'", uninstall_py)
+        build_py = (repo / 'scripts' / 'build.py').read_text()
+        self.assertIn("tools_daemon = tools_dir / 'daemon'", build_py)
+
+    def test_start_sidecar_rotates_core_log_before_opening(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            core_log = base / 'core.log'
+            core_log.write_text('old-log\n')
+            g = make_resident(self)
+            g.m = {'gatewayPort': 0, 'sidecarPort': 17891, 'originalConfig': str(base / 'orig.yaml')}
+            g.core_auth = None
+            g.close_chain = mock.Mock()
+            g.start_business_gateway = mock.Mock()
+            g.emit = mock.Mock()
+            fake_proc = mock.Mock()
+            fake_proc.poll.return_value = None
+            with mock.patch('guard_service.BASE', base), mock.patch('guard_service.RUN', base), \
+                    mock.patch('guard_service.rotate_log') as rot, \
+                    mock.patch('guard_service.subprocess.Popen', return_value=fake_proc), \
+                    mock.patch('guard_service.api', return_value={'version': '1.0'}), \
+                    mock.patch('guard_service.os.chmod'), mock.patch('guard_service.write_lease'), \
+                    mock.patch('guard_service.Gateway'), mock.patch('guard_service.threading.Thread'):
+                (base / 'overlay.json').write_text('{}')
+                g.bundle = None
+                g.start_sidecar_and_overlay()
+            rot.assert_called_once_with(core_log)
+
 
 if __name__ == '__main__':
     unittest.main()

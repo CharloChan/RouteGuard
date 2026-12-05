@@ -62,13 +62,32 @@ struct GuardCommands: Commands {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(replacing: .appTermination) {
+            Button("退出线路保护") {
+                if live.phase == "GUARDED" {
+                    let alert = NSAlert()
+                    alert.messageText = "线路保护正在运行中"
+                    alert.informativeText = "退出界面后后台保护仍会继续运行，但闲置自动退出监控会暂停。确定要退出吗？"
+                    alert.alertStyle = .warning
+                    alert.addButton(withTitle: "继续运行")
+                    alert.addButton(withTitle: "仍要退出")
+                    if alert.runModal() == .alertSecondButtonReturn {
+                        NSApp.terminate(nil)
+                    }
+                } else {
+                    NSApp.terminate(nil)
+                }
+            }
+            .keyboardShortcut("q", modifiers: .command)
+        }
         CommandGroup(replacing: .appSettings) {
             Button("设置…") { openMain(); live.drawerRequest = .settings }
                 .keyboardShortcut(",", modifiers: .command)
         }
         CommandMenu("前往") {
             ForEach(Array(GuardSection.allCases.enumerated()), id: \.element) { index, page in
-                Button(page.rawValue) { live.page = page; openMain() }.keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
+                Button(page.rawValue) { openMain(); live.navigateToSection(page) }
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
             }
             Divider()
             Button("快捷指令面板…") {
@@ -76,7 +95,13 @@ struct GuardCommands: Commands {
                 NotificationCenter.default.post(name: .guardCommandPalette, object: nil)
             }
             .keyboardShortcut("k", modifiers: .command)
-            Button("搜索节点") { live.page = .routes; openMain(); live.searchRequest += 1 }.keyboardShortcut("f").disabled(!live.configurable || live.phase != "PAUSED" || live.candidateActive)
+            Button("搜索节点") {
+                openMain()
+                live.navigateToSection(.routes)
+                live.searchRequest += 1
+            }
+            .keyboardShortcut("f")
+            .disabled(!live.configurable || live.phase != "PAUSED" || live.candidateActive)
             Button("刷新") { live.refreshCurrent() }.keyboardShortcut("r").disabled(live.showsBusy || live.candidateActive)
         }
         CommandMenu("保护") {
@@ -112,22 +137,33 @@ struct GuardStatusMenu: View {
     @GuardViewState private var ctaHovered = false
     @GuardViewState private var recheckSpin = false
     @GuardViewState private var popoverVisible = false
+    @GuardViewState private var confirmQuit = false
 
     private var motion: Bool { !quiet && !systemQuiet }
     private var isGuarded: Bool { live.phase == "GUARDED" }
     private var isStarting: Bool { live.operation == "arm" || ["CHECKING", "BROWSER_CHECKING", "WAKE_CHECKING", "WAKE_BROWSER_CHECKING"].contains(live.phase) }
-    private var emergency: Bool { ["BLOCKED", "COOLDOWN", "ERROR", "UNAVAILABLE"].contains(live.phase) }
+    private var isLocked: Bool { live.phase == "ORDINARY_LOCKED" }
+    private var isSleep: Bool { live.phase == "SLEEP_HOLD" }
+    private var emergency: Bool { !live.connected || ["BLOCKED", "COOLDOWN", "ERROR", "UNAVAILABLE", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK", "RESTORING"].contains(live.phase) }
     private var hasPendingReview: Bool { live.candidateState == "ready" }
     private var isProbingCandidate: Bool { live.candidateState == "checking" }
     private var hasUnsavedDraft: Bool { live.phase == "PAUSED" && live.dirty && !hasPendingReview && !isProbingCandidate }
     private var hasPendingConfig: Bool { hasPendingReview || isProbingCandidate || hasUnsavedDraft }
 
-    private var frontNode: ConfigNode? { live.node(live.snapshot?.frontNodeID ?? "") }
-    private var landingNode: ConfigNode? { live.node(live.snapshot?.landingNodeID ?? "") }
+    private var frontNode: ConfigNode? {
+        live.node(live.initializedDraft ? live.draft.frontID : (live.snapshot?.frontNodeID ?? ""))
+    }
+    private var landingNode: ConfigNode? {
+        live.node(live.initializedDraft ? live.draft.landingID : (live.snapshot?.landingNodeID ?? ""))
+    }
     private var frontDisplayName: String { frontNode?.name ?? live.snapshot?.chain?.first ?? "未设前置" }
     private var landingDisplayName: String { landingNode?.name ?? live.snapshot?.chain?.last ?? "未设落地" }
-    private var entryGeo: GeoCountryInfo? { live.frontGeo }
-    private var exitGeo: GeoCountryInfo? { live.exitGeo }
+    private var entryGeo: GeoCountryInfo? {
+        live.initializedDraft && live.draft.frontID != live.snapshot?.frontNodeID ? nil : live.frontGeo
+    }
+    private var exitGeo: GeoCountryInfo? {
+        live.initializedDraft && live.draft.landingID != live.snapshot?.landingNodeID ? nil : live.exitGeo
+    }
 
     private var canCyclePresets: Bool {
         live.presets.count > 1 && live.phase == "PAUSED" && !live.editingLocked && live.catalog != nil
@@ -135,21 +171,18 @@ struct GuardStatusMenu: View {
 
     private var auroraColor: Color {
         if emergency { return theme.danger }
-        if hasPendingConfig { return Color.orange }
+        if isLocked || hasPendingConfig { return Color.orange }
+        if isSleep { return Color(red: 0.48, green: 0.78, blue: 1.0) }
         if isGuarded || isStarting { return theme.accent }
         return Color(red: 0.45, green: 0.68, blue: 0.98)
     }
 
     private var statusTitle: String {
         if !live.connected { return "未连接" }
-        if isStarting { return "自检中" }
-        if isGuarded { return "保护中" }
-        if emergency { return "断网阻断" }
-        if live.phase == "SLEEP_HOLD" { return live.networkHold ? "网络变化冻结" : "休眠冻结" }
         if hasPendingReview { return "待确认配置" }
         if isProbingCandidate { return "核验出口中" }
         if hasUnsavedDraft { return "配置未保存" }
-        return "待命"
+        return live.compactStatusTitle
     }
 
     var body: some View {
@@ -164,6 +197,8 @@ struct GuardStatusMenu: View {
 
                 if live.phase == "COOLDOWN", let remaining = live.snapshot?.cooldownRemaining {
                     cooldownBanner(remaining: remaining)
+                } else if live.connected && (live.isFaultOrRecoveryPhase || isSleep) {
+                    statusDetailBanner
                 }
 
                 primaryActionRow
@@ -178,7 +213,7 @@ struct GuardStatusMenu: View {
         .environment(\.guardMotion, motion)
         .frame(width: 344)
         .onAppear { popoverVisible = true }
-        .onDisappear { popoverVisible = false }
+        .onDisappear { popoverVisible = false; confirmQuit = false }
     }
 
     @ViewBuilder
@@ -253,12 +288,21 @@ struct GuardStatusMenu: View {
                         .foregroundStyle(.orange)
                 }
                 .buttonStyle(.plain)
-            } else {
-                if !live.connected || live.phase == "PAUSED" {
-                    Text(live.connected ? "已就绪" : "后台离线")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.46))
+            } else if isLocked {
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("启动已拦截")
+                        .font(.system(size: 10, weight: .semibold))
                 }
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(Color.orange.opacity(0.12), in: Capsule())
+            } else if !live.connected {
+                Text("后台离线")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(theme.danger.opacity(0.90))
             }
         }
     }
@@ -299,20 +343,26 @@ struct GuardStatusMenu: View {
                                     GuardSoundEngine.flap()
                                     cyclePreset(-1)
                                 } label: {
-                                    Image(systemName: "chevron.left").font(.system(size: 8.5, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.55))
+                                    Image(systemName: "chevron.left").font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.60))
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("上一收藏方案")
                                 .help("切换上一收藏方案")
                                 Button {
                                     GuardHaptics.levelChange()
                                     GuardSoundEngine.flap()
                                     cyclePreset(1)
                                 } label: {
-                                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.55))
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.60))
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("下一收藏方案")
                                 .help("切换下一收藏方案")
                             }
                         }
@@ -351,15 +401,17 @@ struct GuardStatusMenu: View {
                         onCopy: { live.copyExitIP() }
                     )
                     Spacer(minLength: 4)
-                    let duration = live.protectedDurationText()
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text("已保护")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.44))
-                        Text(duration ?? "--")
-                            .font(.system(size: 13, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(duration == nil ? .white.opacity(0.38) : .white.opacity(0.92))
+                    TimelineView(.periodic(from: .now, by: 30)) { tl in
+                        let duration = live.protectedDurationText(at: tl.date)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text("已保护")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.48))
+                            Text(duration ?? "--")
+                                .font(.system(size: 13, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(duration == nil ? .white.opacity(0.38) : .white.opacity(0.92))
+                        }
                     }
                 }
                 .padding(.horizontal, 13)
@@ -388,6 +440,15 @@ struct GuardStatusMenu: View {
     private var controlTilesRow: some View {
         let keepAwake = live.snapshot?.keepAwake == true
         let awakeLit = keepAwake && isGuarded
+        let desktopCount = live.selectedApplications.filter { !$0.isCLI }.count
+        let cliCount = live.selectedApplications.filter { $0.isCLI }.count
+        let targetSubtitle: String? = {
+            if isGuarded { return "隔离防泄露" }
+            if desktopCount > 0 && cliCount > 0 { return "\(desktopCount) 应用 · \(cliCount) CLI" }
+            if desktopCount > 0 { return "桌面应用" }
+            if cliCount > 0 { return "CLI 工具" }
+            return nil
+        }()
         HStack(spacing: 8) {
             // Left Control Tile: Protected Targets
             Button {
@@ -407,10 +468,12 @@ struct GuardStatusMenu: View {
                             .monospacedDigit()
                             .foregroundStyle(.white.opacity(0.92))
                             .lineLimit(1)
-                        Text(isGuarded ? "TUN 零泄露" : "点击管理目标")
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(isGuarded ? theme.accent.opacity(0.90) : .white.opacity(0.42))
-                            .lineLimit(1)
+                        if let targetSubtitle {
+                            Text(targetSubtitle)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(isGuarded ? theme.accent.opacity(0.90) : .white.opacity(0.48))
+                                .lineLimit(1)
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -443,8 +506,8 @@ struct GuardStatusMenu: View {
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.90))
                             Text(keepAwake ? (isGuarded ? "保持清醒" : "已预设") : "已关闭")
-                                .font(.system(size: 8.5, weight: .medium))
-                                .foregroundStyle(awakeLit ? theme.accent : .white.opacity(0.44))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(awakeLit ? theme.accent : .white.opacity(0.48))
                         }
                     }
                     .padding(.horizontal, 10)
@@ -461,19 +524,55 @@ struct GuardStatusMenu: View {
 
     @ViewBuilder
     private func cooldownBanner(remaining: Int) -> some View {
-        HStack {
-            Label("断网冷却 · 正在恢复普通联网", systemImage: "hourglass").foregroundStyle(theme.danger)
-            Spacer()
-            Text(remaining <= 0 ? "等待确认" : String(format: "%02d:%02d", remaining / 60, remaining % 60))
-                .font(.caption.monospacedDigit().weight(.bold))
-                .foregroundStyle(theme.danger)
-                .rollingNumber(remaining, motion: motion)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label("断网冷却 · 正在恢复普通联网", systemImage: "hourglass").foregroundStyle(theme.danger)
+                Spacer()
+                Text(remaining <= 0 ? "等待确认" : String(format: "%02d:%02d", remaining / 60, remaining % 60))
+                    .font(.caption.monospacedDigit().weight(.bold))
+                    .foregroundStyle(theme.danger)
+                    .rollingNumber(remaining, motion: motion)
+            }
+            if let reason = live.activeFaultSummary {
+                Text(reason)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.74))
+                    .lineLimit(2)
+            }
         }
         .font(.caption)
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.vertical, 8)
         .background(theme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(theme.danger.opacity(0.32), lineWidth: 0.75))
+    }
+
+    @ViewBuilder
+    private var statusDetailBanner: some View {
+        let tint: Color = isSleep ? Color(red: 0.48, green: 0.78, blue: 1.0) : (isLocked ? .orange : theme.danger)
+        let icon = isSleep ? "snowflake" : (isLocked ? "lock.shield.fill" : "exclamationmark.triangle.fill")
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(live.subtitle)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            if let reason = live.activeFaultSummary, reason != live.subtitle {
+                Text("原因：\(reason)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.70))
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
     }
 
     @ViewBuilder
@@ -565,6 +664,26 @@ struct GuardStatusMenu: View {
                     .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.accent.opacity(0.36), lineWidth: 0.85))
                 }
                 .buttonStyle(CockpitKeyPressStyle())
+            } else if !live.connected {
+                Button {
+                    GuardHaptics.tap()
+                    GuardSoundEngine.tick()
+                    Task { await live.refresh() }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("重新连接本机后台")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 37)
+                    .background(theme.danger.opacity(0.18), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.danger.opacity(0.42), lineWidth: 0.85))
+                }
+                .buttonStyle(CockpitKeyPressStyle())
+                .disabled(live.showsBusy)
             } else if ["PAUSED", "ORDINARY_LOCKED"].contains(live.phase) {
                 Button {
                     GuardHaptics.confirm()
@@ -597,6 +716,18 @@ struct GuardStatusMenu: View {
                 .buttonStyle(CockpitKeyPressStyle())
                 .disabled(!live.canArm)
                 .onHover { ctaHovered = $0 }
+
+                if isLocked && live.canPause {
+                    Button {
+                        GuardHaptics.tap()
+                        live.perform("pause")
+                    } label: {
+                        Text("解锁暂停")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .buttonStyle(GlassSecondaryButtonStyle())
+                    .help("解除受保护应用的启动锁定并回到待命")
+                }
             } else if isGuarded {
                 SlideToPause(height: 37, pausing: live.operation == "pause") { live.perform("pause") }
                     .disabled(!live.canPause)
@@ -624,6 +755,7 @@ struct GuardStatusMenu: View {
                 }
                 .buttonStyle(GlassSecondaryButtonStyle())
                 .disabled(live.showsBusy)
+                .accessibilityLabel("立即复检全部防护")
                 .help("立即复检全部防护")
             }
         }
@@ -651,30 +783,40 @@ struct GuardStatusMenu: View {
             }
             .buttonStyle(MenuBarFooterPillStyle())
 
-            Button {
-                NSApp.terminate(nil)
-            } label: {
-                Label("退出", systemImage: "power")
-                    .font(.caption.weight(.medium))
+            if confirmQuit && isGuarded {
+                Button {
+                    NSApp.terminate(nil)
+                } label: {
+                    Label("确认退出？", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(MenuBarFooterPillStyle(destructive: true))
+                .help("保护中退出界面后，守护仍在后台运行，但闲置输入监控会暂停")
+            } else {
+                Button {
+                    if isGuarded {
+                        confirmQuit = true
+                    } else {
+                        NSApp.terminate(nil)
+                    }
+                } label: {
+                    Label("退出", systemImage: "power")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(MenuBarFooterPillStyle(destructive: true))
+                .help(isGuarded ? "保护中退出界面会暂停闲置输入监控，点击两次确认" : "退出界面程序")
             }
-            .buttonStyle(MenuBarFooterPillStyle(destructive: true))
         }
     }
 
     private func cyclePreset(_ delta: Int) {
-        guard canCyclePresets else { return }
-        let count = live.presets.count
-        let idx = live.presets.firstIndex {
-            $0.frontID == live.snapshot?.frontNodeID && $0.landingID == live.snapshot?.landingNodeID
-        } ?? 0
-        let next = (idx + delta + count) % count
-        live.applyPreset(live.presets[next])
+        _ = live.cycleDraftPreset(delta)
     }
 
     private func openMain() { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
-    private func openRouteDrawer() { live.page = .routes; openMain() }
-    private func openAppsDrawer() { live.page = .applications; openMain() }
-    private func openReviewDrawer() { live.showReview = true; openMain() }
+    private func openRouteDrawer() { openMain(); live.navigateToSection(.routes) }
+    private func openAppsDrawer() { openMain(); live.navigateToSection(.applications) }
+    private func openReviewDrawer() { openMain(); live.showReview = true }
     private func openHealthDrawer() {
         openMain()
         live.drawerRequest = .health
