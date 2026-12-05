@@ -310,7 +310,7 @@ FIRST_OPEN_GUIDE_TEXT = """线路保护（RouteGuard）安装与首次打开说�
 
 def build_dmg(app_path: Path, dist: Path) -> Path:
     version = read_app_version()
-    dmg_path = dist / f'线路保护-{version}-arm64.dmg'
+    dmg_path = dist / f'RouteGuard-{version}-arm64.dmg'
     with tempfile.TemporaryDirectory(prefix='routeguard-dmg-', dir='/tmp') as tmp:
         stage = Path(tmp) / 'stage'
         stage.mkdir(parents=True)

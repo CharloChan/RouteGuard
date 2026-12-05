@@ -47,7 +47,7 @@ flowchart LR
 
 ## 安装与分发
 
-- **DMG 独立安装包（推荐）**：打开 `dist/线路保护-1.0.0-arm64.dmg`，将 `线路保护.app` 拖入「应用程序」。首次打开若被 macOS 拦截，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」确认一次；进入应用后按「环境准备」指引直接点击「安装后台保护服务」输入管理员密码即可完成部署，无需手动运行终端脚本。
+- **DMG 独立安装包（推荐）**：从 [GitHub Releases](https://github.com/CharloChan/RouteGuard/releases/latest) 下载或本地构建 `RouteGuard-1.0.0-arm64.dmg`，将 `线路保护.app` 拖入「应用程序」。首次打开若被 macOS 拦截，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」确认一次；进入应用后按「环境准备」指引直接点击「安装后台保护服务」输入管理员密码即可完成部署，无需手动运行终端脚本。
 - **从源码安装/升级**：运行 `./scripts/install.command`。自行构建时建议先建立名为「RouteGuard Local Signing」的自签名代码签名证书，否则每次升级后需重新授权「输入监控」（见 USAGE 第 6 节）。
 
 ## 目录结构
@@ -68,7 +68,7 @@ flowchart LR
 # 1. 一键编译原生组件、构建并签名「线路保护.app」、生成 dist/manifest.json
 python3 scripts/build.py
 
-# 2. 编译、安装 App 到 ~/Applications、生成自包含分发镜像 dist/线路保护-1.0.0-arm64.dmg，并运行全量单元测试
+# 2. 编译、安装 App 到 ~/Applications、生成自包含分发镜像 dist/RouteGuard-1.0.0-arm64.dmg，并运行全量单元测试
 python3 scripts/build.py --install-app --dmg --test
 
 # 仅运行 Python 单元测试（仓库根目录）
@@ -107,6 +107,6 @@ python3 -m unittest
 RouteGuard v1.0.0 keeps chosen macOS apps and command-line tools on one fixed two-hop route (front node → landing node) on top of Clash Verge / Mihomo-family clients in TUN mode, and blocks them if anything would let their traffic leave another way. Everything else keeps following your Clash rules unchanged.
 
 - **Requires:** Apple Silicon Mac running macOS 14+, an administrator account, Xcode Command Line Tools, Clash Verge (or Clash Party / Nyanpasu / FlClash) in service + TUN mode, Santa (system extension + Full Disk Access), Google Chrome (or Chromium/Brave/Edge), and a front node (TCP-based or fixed-port Hysteria2) plus a landing node. Check with `./scripts/install.command --check-only` or the in-app readiness checklist.
-- **Install or upgrade:** drag `线路保护.app` from `dist/线路保护-1.0.0-arm64.dmg` into `/Applications` (on first launch, allow it once in System Settings → Privacy & Security → Open Anyway) and use the in-app privileged backend installer, or build/install from source with `./scripts/install.command`.
+- **Install or upgrade:** download `RouteGuard-1.0.0-arm64.dmg` from [GitHub Releases](https://github.com/CharloChan/RouteGuard/releases/latest) (or build locally), drag `线路保护.app` into `/Applications` (on first launch, allow it once in System Settings → Privacy & Security → Open Anyway) and use the in-app privileged backend installer, or install from source with `./scripts/install.command`.
 - **Risks:** it installs a root LaunchDaemon, changes PF firewall rules and adds Santa rules; on a fault it cuts the whole Mac off the network. Recover with `./scripts/emergency_recover.command`; remove with `./scripts/uninstall.command`.
 - The app UI and [docs/USAGE.md](docs/USAGE.md) are in Chinese. Provided as is under the [MIT License](LICENSE), without warranty. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
