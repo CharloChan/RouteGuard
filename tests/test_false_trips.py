@@ -411,5 +411,164 @@ class CompanionRotationTests(unittest.TestCase):
                     gate.unchanged(force=True)
 
 
+class HighLoadLeaseAndAsyncGateTests(unittest.TestCase):
+    def _resident(self):
+        fixture = test_probing.ResidentProbeTierTests('test_tiered_tick_skips_structure_check_between_intervals_and_wakes_on_network_event')
+        self.addCleanup(fixture.doCleanups)
+        return fixture._resident()
+
+    def test_tick_refreshes_lease_with_fresh_clock_after_slow_structure_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            r = self._resident()
+            r.last_lease = 100.0
+            r.last_structure = 90.0  # force check_structure on this tick
+            clock = [101.0]  # start < 1.5s after last_lease (would have been skipped with stale `now`)
+
+            def slow_structure():
+                clock[0] = 105.5  # simulate 4.5s under heavy swap load
+
+            r.check_structure = Mock(side_effect=slow_structure)
+            with patch('resident.RUN', base), patch('resident.BASE', base), \
+                    patch('resident.continuous', side_effect=lambda: clock[0]), \
+                    patch('resident.write_lease') as lease:
+                r.tick()
+            r.check_structure.assert_called_once()
+            lease.assert_called_once()
+            self.assertEqual(r.last_lease, 105.5)
+
+    def test_guarded_periodic_gatecheck_runs_async_and_enforces_timeout_and_errors(self):
+        import concurrent.futures
+        import resident
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            r = self._resident()
+            r.last_learn = 100.0
+            r.last_security = 0.0
+            fut = concurrent.futures.Future()
+            r.pool.submit = Mock(return_value=fut)
+            with patch('resident.RUN', base), patch('resident.BASE', base), \
+                    patch('resident.continuous', return_value=100.0), patch('resident.write_lease'):
+                r.tick()
+            # Submitted asynchronously without blocking tick()
+            r.pool.submit.assert_called_once_with(r.gate.verify, False, False)
+            self.assertIsNotNone(r.security_job)
+            self.assertEqual(r.last_security, 0.0)
+
+            # Still pending within timeout: does not re-submit or fail
+            r.pool.submit.reset_mock()
+            r.last_learn = 110.0
+            r.last_structure = 110.0
+            r.last_proof = 110.0
+            r.last_inventory = 110.0
+            r.last_leak = 110.0
+            r.last_probe = 110.0
+            with patch('resident.RUN', base), patch('resident.BASE', base), \
+                    patch('resident.continuous', return_value=110.0), patch('resident.write_lease'):
+                r.tick()
+            r.pool.submit.assert_not_called()
+
+            # Past SECURITY_CHECK_TIMEOUT while still pending: trips fail-closed as 'launch'
+            with patch('resident.RUN', base), patch('resident.BASE', base), \
+                    patch('resident.continuous', return_value=100.0 + resident.SECURITY_CHECK_TIMEOUT + 1.0), \
+                    patch('resident.write_lease'):
+                with self.assertRaises(CheckFailure) as timeout_err:
+                    r.tick()
+            self.assertEqual(timeout_err.exception.check, 'launch')
+            self.assertIn('超时', str(timeout_err.exception))
+
+            # Completed ok: clears job and updates last_security
+            fut.set_result(True)
+            with patch('resident.RUN', base), patch('resident.BASE', base), \
+                    patch('resident.continuous', return_value=105.0), patch('resident.write_lease'):
+                r.tick()
+            self.assertIsNone(r.security_job)
+            self.assertEqual(r.last_security, 105.0)
+            self.assertEqual(r.health.rows['launch']['status'], 'passed')
+
+            # Completed with exception: raises CheckFailure('launch', ...)
+            bad_fut = concurrent.futures.Future()
+            bad_fut.set_exception(RuntimeError('external Santa rules present'))
+            r.security_job = (bad_fut, 105.0)
+            with patch('resident.RUN', base), patch('resident.BASE', base), \
+                    patch('resident.continuous', return_value=106.0), patch('resident.write_lease'):
+                with self.assertRaises(CheckFailure) as err:
+                    r.tick()
+            self.assertEqual(err.exception.check, 'launch')
+            self.assertIn('external Santa rules present', str(err.exception))
+
+    def test_verify_exports_santa_rules_only_once_and_still_rejects_foreign(self):
+        g = LaunchGate({'apps': []})
+        owned_rules = [{'rule_type': 'BINARY', 'identifier': 'abc', 'policy': 'SILENT_BLOCKLIST'}]
+        g.available = Mock()
+        g.owned = lambda: owned_rules
+        g.exported = Mock(return_value=list(owned_rules))
+        g.denial_test = Mock()
+
+        g.verify(False, proof=False)
+        self.assertEqual(g.exported.call_count, 1)
+
+        # Foreign rule is still rejected on the single exported snapshot
+        g.exported = Mock(return_value=owned_rules + [{'rule_type': 'BINARY', 'identifier': 'foreign', 'policy': 'ALLOWLIST'}])
+        with self.assertRaisesRegex(RuntimeError, 'external Santa rules present'):
+            g.verify(False, proof=False)
+        self.assertEqual(g.exported.call_count, 1)
+
+    def test_transient_freeze_verify_recovers_on_second_attempt_and_preserves_failure_evidence(self):
+        timeout_round = [
+            {'service': 'https://api.ipify.org?format=json', 'ip': None, 'code': 28, 'connectivity204': False},
+            {'service': 'https://checkip.amazonaws.com/', 'ip': None, 'code': 28, 'connectivity204': False},
+        ]
+        ok_round = [
+            {'service': 'https://api.ipify.org?format=json', 'ip': '24.249.30.21', 'code': 0},
+            {'service': 'https://checkip.amazonaws.com/', 'ip': '24.249.30.21', 'code': 0},
+        ]
+        wrong_round = [
+            {'service': 'https://api.ipify.org?format=json', 'ip': '9.9.9.9', 'code': 0},
+            {'service': 'https://checkip.amazonaws.com/', 'ip': '24.249.30.21', 'code': 0},
+        ]
+
+        # 1. Pure timeout on attempt 1, recovers on attempt 2 while frozen -> thaws cleanly
+        r = self._resident()
+        r.probe = Mock(side_effect=[timeout_round, ok_round])
+        r.check_power_interlock = Mock()
+        with patch('resident.transition'), patch('resident.continuous', return_value=200.0), \
+                patch('resident.time.sleep') as sleeper:
+            r._verify_transient(timeout_round)
+        self.assertEqual(r.probe.call_count, 2)
+        sleeper.assert_called_once()
+        r.freeze.assert_called_once()
+        r.thaw.assert_called_once()
+        r.emit.assert_any_call('TRANSIENT_PROBE_RECOVERED', samples=ok_round)
+
+        # 2. Wrong IP on attempt 1 -> trips immediately without sleeping or running attempt 2
+        r2 = self._resident()
+        r2.probe = Mock(side_effect=[wrong_round, ok_round])
+        r2.check_power_interlock = Mock()
+        with patch('resident.transition'), patch('resident.time.sleep') as sleeper:
+            with self.assertRaisesRegex(CheckFailure, '与预期基准不符'):
+                r2._verify_transient(timeout_round)
+        self.assertEqual(r2.probe.call_count, 1)
+        sleeper.assert_not_called()
+        r2.thaw.assert_not_called()
+
+        # 3. Both attempts fail -> trips AND Health.trip() preserves diagnostic evidence (not wiped to [])
+        r3 = self._resident()
+        r3.probe = Mock(side_effect=[timeout_round, timeout_round])
+        r3.check_power_interlock = Mock()
+        with patch('resident.transition'), patch('resident.time.sleep'):
+            with self.assertRaises(CheckFailure) as exc:
+                r3._verify_transient(timeout_round)
+        self.assertEqual(r3.probe.call_count, 2)
+        r3.health.trip(exc.exception)
+        exit_row = next(row for row in r3.health.fault['checks'] if row['id'] == 'exit')
+        self.assertEqual(exit_row['status'], 'failed')
+        self.assertIn('冻结复核后', exit_row['detail'])
+        labels = [e['label'] for e in exit_row['evidence']]
+        self.assertIn('预期出口', labels)
+        self.assertIn('204 旁路诊断', labels)
+
+
 if __name__ == '__main__':
     unittest.main()

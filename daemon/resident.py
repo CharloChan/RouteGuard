@@ -77,7 +77,7 @@ from proxy_clients import (
 from redact import redact_data
 from self_profile import SelfProfile
 
-BACKEND_REVISION = 51
+BACKEND_REVISION = 52
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 1.5
 STATUS_CACHE_INTERVAL = 1.0
@@ -85,6 +85,8 @@ EXIT_PROBE_INTERVAL = 15.0
 # A probe bounds itself (DoH up to ~20 s over two endpoints, curl 6 s, 204 diagnosis 5 s);
 # this only catches a job that never returns, measured from when it actually starts.
 EXIT_PROBE_HUNG_AFTER = 45.0
+TRANSIENT_VERIFY_ATTEMPTS = 2
+TRANSIENT_VERIFY_RETRY_DELAY = 2.0
 # Declared upper bounds for long synchronous steps, during which the lease stays fresh.
 # Each is the sum of the step's own bounded timeouts with margin; past it SleepFence acts.
 # Arm and recheck include up to two Chrome self-check attempts (each: start 15 s, CDP list 4 s,
@@ -96,6 +98,7 @@ LEAK_PROBE_INTERVAL = 30.0
 # Learning reads Clash's connection list while paused (normal use) and while guarded.
 DOMAIN_LEARN_INTERVAL = 10.0
 SECURITY_CHECK_INTERVAL = 10.0
+SECURITY_CHECK_TIMEOUT = 25.0
 LOCKED_SECURITY_CHECK_INTERVAL = 5.0
 # Wait briefly after PF BLOCK so Santa can finish hashing large binaries (~200-400 ms) in AUTH_EXEC
 # before stop_protected_apps() sends SIGTERM.
@@ -204,11 +207,12 @@ class Resident(Guard):
         self.idle_baseline_continuous = 0.0
         self.idle_reader = read_hid_idle_seconds
 
-        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
         # The exit check is security-critical: it never queues behind other background jobs.
         self.exit_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.lease_budget = LeaseBudget(write_lease)
         self.inventory_job = None
+        self.security_job = None
         self.leak_job = None
         self.proof_job = None
         self.ip_job = None
@@ -754,6 +758,7 @@ class Resident(Guard):
         self.ip_job = None
         self.warm_job = None
         self.inventory_job = None
+        self.security_job = None
         self.last_proof = continuous()
 
         # 3. Lock target execution via Santa AUTH_EXEC before terminating processes so they cannot respawn.
@@ -826,6 +831,7 @@ class Resident(Guard):
         self.ip_job = None
         self.warm_job = None
         self.inventory_job = None
+        self.security_job = None
         self.state.update(
             phase='SLEEP_HOLD',
             holdKind=kind,
@@ -1015,7 +1021,7 @@ class Resident(Guard):
             return self._verify_transient(failed_samples)
 
     def _verify_transient(self, failed_samples):
-        """Tier-B handler: freeze business traffic & apps immediately, then run 1 bounded verify probe."""
+        """Tier-B handler: freeze business traffic & apps immediately, then run up to 2 bounded verify probes."""
         self._transient_frozen = True
         if self.business_gateway:
             self.business_gateway.close_tunnels()
@@ -1024,14 +1030,21 @@ class Resident(Guard):
             'TRANSIENT_PROBE_TIMEOUT_FROZEN',
             samples=[{'service': s.get('service'), 'code': s.get('code'), 'ip': s.get('ip')} for s in failed_samples],
         )
-        self.check_structure(force=True)
-        verify_samples = self.probe()
-        self.state['samples'] = verify_samples
-        self.observed_samples(verify_samples)
-        verdict = exit_verdict(verify_samples, self.m['expectedIP'])
-        if verdict == 'mismatch':
-            raise CheckFailure('exit', '冻结复核时出口 IP 与预期基准不符')
-        if verdict != 'confirmed':
+        verify_samples = None
+        for attempt in range(1, TRANSIENT_VERIFY_ATTEMPTS + 1):
+            self.check_structure(force=True)
+            verify_samples = self.probe()
+            self.state['samples'] = verify_samples
+            self.observed_samples(verify_samples)
+            verdict = exit_verdict(verify_samples, self.m['expectedIP'])
+            if verdict == 'mismatch':
+                raise CheckFailure('exit', '冻结复核时出口 IP 与预期基准不符')
+            if verdict == 'confirmed':
+                break
+            if attempt < TRANSIENT_VERIFY_ATTEMPTS:
+                self.check_power_interlock()
+                time.sleep(TRANSIENT_VERIFY_RETRY_DELAY)
+        else:
             raise CheckFailure('exit', '冻结复核后两个出口检测服务仍无回应')
         self.check_structure(force=True)
         with transition():
@@ -1198,6 +1211,7 @@ class Resident(Guard):
         self.ip_job = None
         self.warm_job = None
         self.inventory_job = None
+        self.security_job = None
         self.state['strictLaunchGateAvailable'] = False
         self.state.pop('gateError', None)
         (RUN / 'sleep-trip').unlink(missing_ok=True)
@@ -1737,6 +1751,13 @@ class Resident(Guard):
             'learningError': self.state.get('learningError') or learner.load_error,
         }
 
+    def _refresh_lease(self, force=False):
+        """Renew SleepFence lease using a fresh continuous clock so slow ticks never skip renewal."""
+        now = continuous()
+        if force or now - self.last_lease >= LEASE_INTERVAL:
+            write_lease()
+            self.last_lease = continuous()
+
     def tick(self):
         profile = self.self_profile
         if profile is not None and profile.due():
@@ -1803,9 +1824,18 @@ class Resident(Guard):
                 raise CheckFailure('main-core', 'Clash 主核心进程已意外退出')
             if (watcher and watcher.changed.is_set()) or now - self.last_structure >= STRUCTURE_CHECK_INTERVAL:
                 self.check_structure()
-            if now - self.last_security > SECURITY_CHECK_INTERVAL:
-                self.gatecheck(False, proof=False)
-                self.last_security = continuous()
+                self._refresh_lease()
+            if self.security_job:
+                job, started = self.security_job
+                if job.done():
+                    self.checked('launch', job.result, '启动拦截组件与规则已核对')
+                    self.state['strictLaunchGateAvailable'] = True
+                    self.security_job = None
+                    self.last_security = continuous()
+                elif continuous() - started > SECURITY_CHECK_TIMEOUT:
+                    raise CheckFailure('launch', '启动拦截组件检查超时')
+            elif now - self.last_security > SECURITY_CHECK_INTERVAL:
+                self.security_job = (self.pool.submit(self.gate.verify, False, False), continuous())
             if self.inventory_job:
                 job, started = self.inventory_job
                 if job.done():
@@ -1941,9 +1971,7 @@ class Resident(Guard):
                 if self.hold_ready():
                     self.recheck_hold()
 
-        if now - self.last_lease >= LEASE_INTERVAL:
-            write_lease()
-            self.last_lease = now
+        self._refresh_lease()
 
     def tick_failure(self, error):
         """The single entry for every check failure, from the main loop or a user action."""

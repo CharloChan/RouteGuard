@@ -59,7 +59,8 @@ class DelegateTests(unittest.TestCase):
 
         with patch('delegates.cmd', side_effect=fake_cmd):
             owners = delegates.socket_owners({20: APP})
-        self.assertEqual(calls, [5, 8])
+        self.assertEqual(calls, [3, 5])
+        self.assertLess(sum(calls), 12)
         self.assertEqual(owners[('198.18.0.1', '59096')], APP)
 
 

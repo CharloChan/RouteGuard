@@ -59,9 +59,9 @@ def socket_owners(delegates):
         return {}
     pids = ','.join(str(int(p)) for p in sorted(delegates))
     try:
-        out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=5, check=False).stdout
+        out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=3, check=False).stdout
     except subprocess.TimeoutExpired:
-        out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=8, check=False).stdout
+        out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=5, check=False).stdout
     owners = {}
     current = None
     for line in out.splitlines():

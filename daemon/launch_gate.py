@@ -1,7 +1,7 @@
 """Narrow Santa adapter. No own ES entitlement; official signed Santa is required.
 Never adopt an existing rule database. Journal owned identifiers before mutation.
 """
-import errno,hashlib,json,os,subprocess,time,re,datetime
+import errno,hashlib,json,os,subprocess,threading,time,re,datetime
 from pathlib import Path
 from guardlib import BASE,RUN,CHROME,cmd,atomic
 CTL=Path('/Applications/Santa.app/Contents/MacOS/santactl')
@@ -47,18 +47,23 @@ class LaunchGate:
         if state.get('daemon',{}).get('static_rules',0):raise RuntimeError('external Santa static rules present')
         return state
     def exported(self):
-        target=BASE/'santa-rule-readback.json';target.unlink(missing_ok=True)
-        result=cmd([str(CTL),'rule','--export',str(target)],timeout=8,check=False)
-        if result.returncode:
-            if result.returncode==1 and 'No rules to export.' in result.stdout+result.stderr:
-                stats=json.loads(self.cli('status','--json'))
-                if not any(stats.get('rule_types',{'unknown':1}).values()):return []
-            raise RuntimeError('unable to read Santa rule database')
-        return json.loads(target.read_text())['rules']
+        target=BASE/f'santa-rule-readback.{os.getpid()}.{threading.get_ident()}.json';target.unlink(missing_ok=True)
+        try:
+            result=cmd([str(CTL),'rule','--export',str(target)],timeout=8,check=False)
+            if result.returncode:
+                if result.returncode==1 and 'No rules to export.' in result.stdout+result.stderr:
+                    stats=json.loads(self.cli('status','--json'))
+                    if not any(stats.get('rule_types',{'unknown':1}).values()):return []
+                raise RuntimeError('unable to read Santa rule database')
+            return json.loads(target.read_text())['rules']
+        finally:
+            target.unlink(missing_ok=True)
     def owned(self):return json.loads(self.journal.read_text()) if self.journal.exists() else []
-    def check_foreign(self):
+    def check_foreign(self,rules=None):
         own={key(r) for r in self.owned()}
-        if any(key(r) not in own for r in self.exported()):raise RuntimeError('external Santa rules present; refusing to override them')
+        actual=self.exported() if rules is None else rules
+        if any(key(r) not in own for r in actual):raise RuntimeError('external Santa rules present; refusing to override them')
+        return actual
     def prepare(self):
         self.available();self.check_foreign()
         items=inventory(self.m);atomic(self.catalog,items)
@@ -190,9 +195,12 @@ class LaunchGate:
         bad_rules=sorted({str(x.get('Rule','None')) for x in values if not x.get('Rule','').startswith('Blocked')})
         raise RuntimeError(f'Application effective execution decision is not BLOCK: {", ".join(bad_rules[:3])}')
     def verify(self,blocked,proof=True,force_fileinfo=False):
-        self.available();self.check_foreign()
-        wanted={key(r) for r in (self.owned() if blocked else self.owned()[:1])}
-        actual=self.exported();policies={key(r):r['policy'] for r in self.owned()}
+        self.available()
+        actual=self.exported()
+        self.check_foreign(actual)
+        owned=self.owned()
+        wanted={key(r) for r in (owned if blocked else owned[:1])}
+        policies={key(r):r['policy'] for r in owned}
         if {key(r) for r in actual}!=wanted or any(r['policy']!=policies.get(key(r)) for r in actual):raise RuntimeError('launch gate rules differ')
         if proof and (self.proofAt is None or time.monotonic()-self.proofAt>15):self.denial_test()
         if blocked:

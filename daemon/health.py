@@ -84,7 +84,10 @@ class Health:
         if 'physicalDNSTCPBlocked' in result and 'physicalDoTBlocked' in result:
             self.record('dns-tcp-leak','passed' if result['physicalDNSTCPBlocked'] and result['physicalDoTBlocked'] else 'failed','已拦截：物理口 TCP 53 / 853 直连未建立连接（PF 拦截生效）' if result['physicalDNSTCPBlocked'] and result['physicalDoTBlocked'] else '不允许的 DNS TCP / DoT 直连已建立')
     def trip(self,reason):
-        if isinstance(reason,CheckFailure):self.record(reason.check,'failed',str(reason))
+        if isinstance(reason,CheckFailure):
+            prev=self.rows.get(reason.check)
+            ev=prev.get('evidence') if prev and prev.get('status')=='failed' else None
+            self.record(reason.check,'failed',str(reason),ev)
         rows=self.export('GUARDED')
         if not self.active:
             # Checks stopped at the last fault, so every row is from before it. Only this failure is new:
