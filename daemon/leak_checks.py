@@ -82,30 +82,14 @@ def policy_snapshot(home, domain='com.google.Chrome'):
 
 def _run_probes_local(interface, dns_targets=None):
     def tcp():
-        p = cmd(
-            [
-                '/usr/bin/curl',
-                '-q',
-                '-k',
-                '--noproxy',
-                '*',
-                '--interface',
-                interface,
-                '--connect-timeout',
-                '1.5',
-                '--max-time',
-                '2',
-                '--output',
-                '/dev/null',
-                '--write-out',
-                '%{http_code}',
-                'https://1.1.1.1/cdn-cgi/trace',
-            ],
-            timeout=3,
-            check=False,
-        )
-        # Any HTTP status proves a forbidden direct path, including 4xx/5xx.
-        return p.stdout.strip() not in ('', '000') or p.returncode == 0
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1.5)
+                sock.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(interface))
+                sock.connect(('1.1.1.1', 443))
+                return True
+        except OSError:
+            return False
 
     def v6():
         try:
@@ -139,12 +123,15 @@ def _run_probes_local(interface, dns_targets=None):
 
 
 # Inline probe payload for root -> non-root UID drop (0700 root-only BASE dir is unreadable by non-root user).
-_UID_PROBE_SCRIPT = """import concurrent.futures,json,secrets,socket,struct,subprocess,sys
+# Pure socket probes avoid nested /usr/bin/curl forks and xcrun shims that previously timed out under high CPU load.
+_UID_PROBE_SCRIPT = """import concurrent.futures,json,secrets,socket,struct,sys
 iface=sys.argv[1]
 dns_targets=json.loads(sys.argv[2])
 def tcp():
- p=subprocess.run(['/usr/bin/curl','-q','-k','--noproxy','*','--interface',iface,'--connect-timeout','1.5','--max-time','2','--output','/dev/null','--write-out','%{http_code}','https://1.1.1.1/cdn-cgi/trace'],text=True,capture_output=True,timeout=4)
- return p.stdout.strip() not in ('','000') or p.returncode==0
+ try:
+  with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as s:
+   s.settimeout(1.5);s.setsockopt(socket.IPPROTO_IP,25,socket.if_nametoindex(iface));s.connect(('1.1.1.1',443));return True
+ except OSError:return False
 def dns_one(srv):
  tx=secrets.randbelow(65536);name='guard-'+secrets.token_hex(5)+'.example.com'
  q=struct.pack('!HHHHHH',tx,0x100,1,0,0,0)+b''.join(bytes([len(x)])+x.encode() for x in name.split('.'))+b'\\0'+struct.pack('!HH',1,1)
@@ -154,7 +141,7 @@ def dns_one(srv):
   return len(r)>=12 and r[:2]==q[:2]
  except OSError:return False
 def dns_udp():
- with concurrent.futures.ThreadPoolExecutor(max_workers=len(dns_targets)) as pool:return any(list(pool.map(dns_one,dns_targets)))
+ with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,len(dns_targets))) as pool:return any(list(pool.map(dns_one,dns_targets)))
 def v6():
  try:
   with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as s:
@@ -175,11 +162,12 @@ class ProbeIncomplete(RuntimeError):
 
 
 def _uid_probe(m, dns_targets):
+    python_bin = sys.executable if (sys.executable and os.access(sys.executable, os.X_OK)) else '/usr/bin/python3'
     proc = subprocess.run(
-        ['/usr/bin/python3', '-I', '-c', _UID_PROBE_SCRIPT, m['interface'], json.dumps(dns_targets)],
+        [python_bin, '-I', '-c', _UID_PROBE_SCRIPT, m['interface'], json.dumps(dns_targets)],
         capture_output=True,
         text=True,
-        timeout=8,
+        timeout=12,
         cwd='/tmp',
         user=int(m['uid']),
         group=int(m['gid']),
@@ -206,6 +194,7 @@ def probes(m):
                 if attempt == 2:
                     raise RuntimeError(f'直连探针未完成：{reason}（已复核一次）') from error
                 reverified = reason
+                time.sleep(0.25)
     else:
         values = _run_probes_local(m['interface'], dns_targets=dns_targets)
 

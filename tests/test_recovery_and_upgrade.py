@@ -132,6 +132,62 @@ class RecoveryAndUpgradeTests(unittest.TestCase):
                 g.start_sidecar_and_overlay()
             rot.assert_called_once_with(core_log)
 
+    def test_write_launchd_plist_skips_rewrite_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plist_path = Path(tmp) / 'local.routeguard.plist'
+            data = upgrade_resident.launchd_definition('local.routeguard')
+            upgrade_resident.write_launchd_plist(plist_path, data)
+            st1 = plist_path.lstat()
+            self.assertEqual(st1.st_mode & 0o777, 0o644)
+
+            # Writing identical content must keep the exact same inode (avoid BTM re-registration churn).
+            upgrade_resident.write_launchd_plist(plist_path, data)
+            st2 = plist_path.lstat()
+            self.assertEqual(st1.st_ino, st2.st_ino)
+
+            # Changing content atomically replaces the file.
+            changed = dict(data, ThrottleInterval=5)
+            upgrade_resident.write_launchd_plist(plist_path, changed)
+            st3 = plist_path.lstat()
+            self.assertNotEqual(st1.st_ino, st3.st_ino)
+
+    def test_wait_launchd_unloaded_polls_until_service_is_gone(self):
+        results = [
+            mock.Mock(returncode=0),
+            mock.Mock(returncode=0),
+            mock.Mock(returncode=113),
+        ]
+        with mock.patch('upgrade_resident.cmd', side_effect=results) as m_cmd, \
+                mock.patch('upgrade_resident.time.sleep') as m_sleep:
+            self.assertTrue(upgrade_resident.wait_launchd_unloaded('local.routeguard.power', timeout=2.0, poll_interval=0.01))
+        self.assertEqual(m_cmd.call_count, 3)
+        self.assertEqual(m_sleep.call_count, 2)
+
+    def test_bootstrap_launchd_service_retries_transient_bootout_race(self):
+        calls = []
+
+        def fake_cmd(argv, **kwargs):
+            calls.append(argv)
+            if argv[1] == 'bootstrap' and len([c for c in calls if c[1] == 'bootstrap']) == 1:
+                return mock.Mock(returncode=37, stdout='', stderr='Bootstrap failed: 37: Operation already in progress')
+            if argv[1] == 'print':
+                # First check inside retry sees old job still tearing down, then gone on wait_launchd_unloaded.
+                return mock.Mock(returncode=0 if len([c for c in calls if c[1] == 'print']) == 1 else 113, stdout='', stderr='')
+            return mock.Mock(returncode=0, stdout='', stderr='')
+
+        with mock.patch('upgrade_resident.cmd', side_effect=fake_cmd), \
+                mock.patch('upgrade_resident.time.sleep'):
+            upgrade_resident.bootstrap_launchd_service(
+                'local.routeguard.power',
+                Path('/Library/LaunchDaemons/local.routeguard.power.plist'),
+                attempts=3,
+                retry_delay=0.01,
+            )
+        bootstraps = [c for c in calls if c[1] == 'bootstrap']
+        bootouts = [c for c in calls if c[1] == 'bootout']
+        self.assertEqual(len(bootstraps), 2)
+        self.assertEqual(len(bootouts), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -51,6 +51,7 @@ PRODUCTION_MODULES = [
 
 APP_SWIFT_SOURCES = [
     'LiveGuard.swift',
+    'LiquidGlassEngine.swift',
     'GuardDesignSystem.swift',
     'OnboardingViews.swift',
     'UnifiedGuard.swift',
@@ -375,6 +376,7 @@ def run_swift_tests():
             [
                 'swiftc', '-target', APPLE_SILICON_TARGET, '-parse-as-library', *cache_flags,
                 str(APP_DIR / 'LiveGuard.swift'),
+                str(APP_DIR / 'LiquidGlassEngine.swift'),
                 str(APP_DIR / 'GuardDesignSystem.swift'),
                 str(APP_DIR / 'OnboardingViews.swift'),
                 str(APP_DIR / 'WiFiIncident.swift'),

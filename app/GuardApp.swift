@@ -211,6 +211,7 @@ struct GuardStatusMenu: View {
         }
         .floatingTipLayer()
         .environment(\.guardMotion, motion)
+        .environment(\.guardWindowVisible, popoverVisible)
         .frame(width: 344)
         .onAppear { popoverVisible = true }
         .onDisappear { popoverVisible = false; confirmQuit = false }
@@ -219,8 +220,14 @@ struct GuardStatusMenu: View {
     @ViewBuilder
     private var backdropLayer: some View {
         theme.night
+        LiquidAtmosphereBackdrop(
+            accent: auroraColor,
+            secondary: theme.atmosphere,
+            active: isGuarded || emergency || hasPendingConfig,
+            alert: emergency
+        )
         RadialGradient(
-            colors: [auroraColor.opacity(isGuarded || emergency || hasPendingConfig ? 0.20 : 0.11), .clear],
+            colors: [auroraColor.opacity(isGuarded || emergency || hasPendingConfig ? 0.22 : 0.12), .clear],
             center: UnitPoint(x: 0.5, y: 0.0),
             startRadius: 4,
             endRadius: 220
@@ -255,10 +262,9 @@ struct GuardStatusMenu: View {
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundStyle(.white.opacity(0.95))
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4.5)
-            .background(auroraColor.opacity(0.11), in: Capsule())
-            .overlay(Capsule().strokeBorder(auroraColor.opacity(0.38), lineWidth: 0.85))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .liquidGlass(in: Capsule(), tier: .clear, tint: emergency ? theme.danger : nil)
 
             Spacer()
 
@@ -268,16 +274,17 @@ struct GuardStatusMenu: View {
                 } label: {
                     HStack(spacing: 4) {
                         MorphingShieldGlyph(guarded: true, emergency: live.failedChecksCount > 0, size: 12, pulsing: popoverVisible)
-                        Text("\(live.passedChecksCount)/\(live.totalChecksCount) 通过")
-                            .font(.system(size: 10, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(live.failedChecksCount > 0 ? theme.danger : theme.accent)
+                        LiquidRollingNumber(
+                            text: "\(live.passedChecksCount)/\(live.totalChecksCount) 通过",
+                            font: .system(size: 10, weight: .semibold),
+                            color: live.failedChecksCount > 0 ? theme.danger : theme.accent
+                        )
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3.5)
-                    .background(Color.white.opacity(0.05), in: Capsule())
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .liquidGlass(in: Capsule(), tier: .control, tint: live.failedChecksCount > 0 ? theme.danger : nil, interactive: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, glowIntensity: 0.16, wobbleScale: 0.88))
                 .help("点击在主窗口查看检查结果")
             } else if hasPendingReview {
                 Button {
@@ -286,8 +293,11 @@ struct GuardStatusMenu: View {
                     Text("出口检查完成 →")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .liquidGlass(in: Capsule(), tier: .control, tint: .orange, interactive: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .orange, glowIntensity: 0.16, wobbleScale: 0.88))
             } else if isLocked {
                 HStack(spacing: 4) {
                     Image(systemName: "lock.fill")
@@ -309,8 +319,8 @@ struct GuardStatusMenu: View {
 
     @ViewBuilder
     private var routeCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-        SpotlightCell(tint: auroraColor, active: isGuarded) {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        SpotlightCell(tint: .white, active: false) {
             VStack(spacing: 0) {
                 // Dual-Hop Route Header (HKG ── 11,663 KM ── LAX)
                 HStack(alignment: .center, spacing: 4) {
@@ -407,10 +417,11 @@ struct GuardStatusMenu: View {
                             Text("已保护")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.48))
-                            Text(duration ?? "--")
-                                .font(.system(size: 13, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(duration == nil ? .white.opacity(0.38) : .white.opacity(0.92))
+                            LiquidRollingNumber(
+                                text: duration ?? "--",
+                                font: .system(size: 13, weight: .semibold),
+                                color: duration == nil ? .white.opacity(0.38) : .white.opacity(0.92)
+                            )
                         }
                     }
                 }
@@ -418,22 +429,32 @@ struct GuardStatusMenu: View {
                 .padding(.vertical, 10)
             }
         }
-        .background(
-            LinearGradient(colors: [theme.passTop, theme.passBottom], startPoint: .top, endPoint: .bottom),
-            in: shape
-        )
+        .background {
+            ZStack {
+                LiquidVisualEffectBackdrop(material: .popover, blendingMode: .withinWindow, emphasized: true)
+                shape.fill(Color(red: 0.145, green: 0.152, blue: 0.168).opacity(0.60))
+                shape.fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.10), Color.white.opacity(0.015), .clear],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            }
+            .clipShape(shape)
+        }
         .clipShape(shape)
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [auroraColor.opacity(isGuarded || hasPendingConfig ? 0.36 : 0.18), Color.white.opacity(0.10)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 0.85
+            LiquidFresnelRim(
+                shape: shape,
+                tint: emergency ? theme.danger : .white,
+                intensity: emergency ? 1.08 : 0.88,
+                chromatic: emergency,
+                lineWidth: 0.92
             )
         )
-        .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+        .shadow(color: emergency ? theme.danger.opacity(0.18) : .clear, radius: 14, y: 3)
+        .shadow(color: .black.opacity(0.36), radius: 14, y: 6)
     }
 
     @ViewBuilder
@@ -463,11 +484,17 @@ struct GuardStatusMenu: View {
                             .foregroundStyle(.white.opacity(0.45))
                     }
                     VStack(alignment: .leading, spacing: 1.5) {
-                        Text("\(live.selectedApplications.count) 项受保护")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.92))
-                            .lineLimit(1)
+                        HStack(spacing: 0) {
+                            LiquidRollingNumber(
+                                text: "\(live.selectedApplications.count)",
+                                font: .system(size: 10.5, weight: .semibold),
+                                color: .white.opacity(0.94)
+                            )
+                            Text(" 项受保护")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+                        .lineLimit(1)
                         if let targetSubtitle {
                             Text(targetSubtitle)
                                 .font(.system(size: 10, weight: .medium))
@@ -497,9 +524,13 @@ struct GuardStatusMenu: View {
                             Circle()
                                 .fill(awakeLit ? theme.accent.opacity(0.22) : (keepAwake ? Color.white.opacity(0.12) : Color.white.opacity(0.06)))
                                 .frame(width: 22, height: 22)
-                            Image(systemName: keepAwake ? "bolt.fill" : "moon.zzz")
+                            // Unified `sun.max.fill / moon.fill` icon matching main window CockpitAwakeKey!
+                            Image(systemName: keepAwake ? "sun.max.fill" : "moon.fill")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(awakeLit ? theme.accent : (keepAwake ? .white.opacity(0.88) : .white.opacity(0.46)))
+                                .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                                .rotationEffect(.degrees(keepAwake && motion ? 360 : 0))
+                                .animation(motion ? GuardTokens.smooth : nil, value: keepAwake)
                         }
                         VStack(alignment: .leading, spacing: 1.5) {
                             Text("防休眠")
@@ -528,10 +559,11 @@ struct GuardStatusMenu: View {
             HStack {
                 Label("断网冷却 · 正在恢复普通联网", systemImage: "hourglass").foregroundStyle(theme.danger)
                 Spacer()
-                Text(remaining <= 0 ? "等待确认" : String(format: "%02d:%02d", remaining / 60, remaining % 60))
-                    .font(.caption.monospacedDigit().weight(.bold))
-                    .foregroundStyle(theme.danger)
-                    .rollingNumber(remaining, motion: motion)
+                LiquidRollingNumber(
+                    text: remaining <= 0 ? "等待确认" : String(format: "%02d:%02d", remaining / 60, remaining % 60),
+                    font: .caption.monospacedDigit().weight(.bold),
+                    color: theme.danger
+                )
             }
             if let reason = live.activeFaultSummary {
                 Text(reason)
@@ -541,10 +573,18 @@ struct GuardStatusMenu: View {
             }
         }
         .font(.caption)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(theme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(theme.danger.opacity(0.32), lineWidth: 0.75))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(red: 0.14, green: 0.148, blue: 0.165).opacity(0.56), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            LiquidFresnelRim(
+                shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                tint: .white,
+                intensity: 0.72,
+                chromatic: false,
+                lineWidth: 0.82
+            )
+        )
     }
 
     @ViewBuilder
@@ -569,10 +609,18 @@ struct GuardStatusMenu: View {
                     .lineLimit(2)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(red: 0.14, green: 0.148, blue: 0.165).opacity(0.56), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            LiquidFresnelRim(
+                shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                tint: .white,
+                intensity: 0.72,
+                chromatic: false,
+                lineWidth: 0.82
+            )
+        )
     }
 
     @ViewBuilder
@@ -600,11 +648,11 @@ struct GuardStatusMenu: View {
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        in: Capsule()
                     )
                     .shadow(color: Color.orange.opacity(ctaHovered ? 0.38 : 0.22), radius: ctaHovered ? 12 : 8, y: 3)
                 }
-                .buttonStyle(CockpitKeyPressStyle())
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .orange, wobbleScale: 0.9))
                 .onHover { ctaHovered = $0 }
             } else if isProbingCandidate {
                 Button {
@@ -618,10 +666,10 @@ struct GuardStatusMenu: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 37)
-                    .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.orange.opacity(0.36), lineWidth: 0.85))
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.orange.opacity(0.36), lineWidth: 0.85))
                 }
-                .buttonStyle(CockpitKeyPressStyle())
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .orange, wobbleScale: 0.9))
             } else if hasUnsavedDraft {
                 Button {
                     openRouteDrawer()
@@ -643,11 +691,11 @@ struct GuardStatusMenu: View {
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        in: Capsule()
                     )
                     .shadow(color: Color.orange.opacity(0.24), radius: 8, y: 2)
                 }
-                .buttonStyle(CockpitKeyPressStyle())
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .orange, wobbleScale: 0.9))
             } else if isStarting {
                 Button {
                     openMain()
@@ -660,10 +708,10 @@ struct GuardStatusMenu: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 37)
-                    .background(theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.accent.opacity(0.36), lineWidth: 0.85))
+                    .background(theme.accent.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().strokeBorder(theme.accent.opacity(0.36), lineWidth: 0.85))
                 }
-                .buttonStyle(CockpitKeyPressStyle())
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: theme.accent, wobbleScale: 0.9))
             } else if !live.connected {
                 Button {
                     GuardHaptics.tap()
@@ -679,10 +727,10 @@ struct GuardStatusMenu: View {
                     .foregroundStyle(.white.opacity(0.92))
                     .frame(maxWidth: .infinity)
                     .frame(height: 37)
-                    .background(theme.danger.opacity(0.18), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(theme.danger.opacity(0.42), lineWidth: 0.85))
+                    .background(theme.danger.opacity(0.18), in: Capsule())
+                    .overlay(Capsule().strokeBorder(theme.danger.opacity(0.42), lineWidth: 0.85))
                 }
-                .buttonStyle(CockpitKeyPressStyle())
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: theme.danger, wobbleScale: 0.9))
                 .disabled(live.showsBusy)
             } else if ["PAUSED", "ORDINARY_LOCKED"].contains(live.phase) {
                 Button {
@@ -702,18 +750,23 @@ struct GuardStatusMenu: View {
                     .frame(height: 37)
                     .background(
                         live.canArm
-                            ? AnyShapeStyle(LinearGradient(colors: theme.ctaGradient.map { $0.opacity(ctaHovered ? 1.0 : 0.94) }, startPoint: .top, endPoint: .bottom))
+                            ? AnyShapeStyle(LinearGradient(colors: theme.ctaGradient.map { $0.opacity(ctaHovered ? 1.0 : 0.95) }, startPoint: .top, endPoint: .bottom))
                             : AnyShapeStyle(Color.white.opacity(0.08)),
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        in: Capsule()
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(Color.white.opacity(live.canArm ? (ctaHovered ? 0.46 : 0.26) : 0.06), lineWidth: 0.85)
+                        LiquidFresnelRim(
+                            shape: Capsule(),
+                            tint: .white,
+                            intensity: live.canArm ? (ctaHovered ? 1.22 : 0.92) : 0.25,
+                            chromatic: false,
+                            lineWidth: 0.9
+                        )
                     )
-                    .shadow(color: live.canArm ? theme.accent.opacity(ctaHovered ? 0.36 : 0.16) : .clear, radius: ctaHovered ? 13 : 6, y: 3)
+                    .shadow(color: Color.black.opacity(live.canArm ? 0.30 : 0.0), radius: ctaHovered ? 12 : 7, y: 3)
                     .animation(GuardTokens.tap, value: ctaHovered)
                 }
-                .buttonStyle(CockpitKeyPressStyle())
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, wobbleScale: 0.95))
                 .disabled(!live.canArm)
                 .onHover { ctaHovered = $0 }
 
@@ -750,10 +803,13 @@ struct GuardStatusMenu: View {
                     live.perform("recheck")
                 } label: {
                     Image(systemName: "arrow.trianglehead.2.clockwise")
-                        .font(.callout.weight(.semibold))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
                         .rotationEffect(.degrees(recheckSpin ? 360 : 0))
+                        .frame(width: 37, height: 37)
+                        .liquidGlass(in: Circle(), tier: .control, tint: nil, interactive: true)
                 }
-                .buttonStyle(GlassSecondaryButtonStyle())
+                .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, wobbleScale: 0.95))
                 .disabled(live.showsBusy)
                 .accessibilityLabel("立即复检全部防护")
                 .help("立即复检全部防护")

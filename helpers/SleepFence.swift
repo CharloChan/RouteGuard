@@ -56,7 +56,8 @@ mach_timebase_info(&timebase)
 let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
     guard FileManager.default.fileExists(atPath: base + "/fence-active") else { return }
     let now = Double(mach_continuous_time()) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
-    let value = (try? String(contentsOfFile: run + "/lease", encoding: .utf8)).flatMap { Double($0) } ?? 0
+    let value = (try? String(contentsOfFile: run + "/lease", encoding: .utf8))
+        .flatMap { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
     if now - value > 12 || value > now + 1 { _ = blockBeforeSleep("monitor-lease-expired") }
 }
 RunLoop.current.add(timer, forMode: .common)

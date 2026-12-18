@@ -45,12 +45,50 @@ def write_launchd_plist(path, data):
     path = Path(path)
     if path.is_symlink():
         raise RuntimeError('launchd plist is a symlink: ' + str(path))
+    encoded = plistlib.dumps(data)
+    if path.is_file():
+        try:
+            if path.read_bytes() == encoded:
+                if (path.lstat().st_mode & 0o777) != 0o644:
+                    path.chmod(0o644)
+                return
+        except OSError:
+            pass
     tmp = path.with_name(path.name + '.new')
     if tmp.is_symlink():
         raise RuntimeError('launchd temp plist is a symlink: ' + str(tmp))
-    tmp.write_bytes(plistlib.dumps(data))
+    tmp.write_bytes(encoded)
     tmp.chmod(0o644)
     tmp.replace(path)
+
+
+def wait_launchd_unloaded(label, timeout=5.0, poll_interval=0.05):
+    """Wait until launchd finishes tearing down a booted-out system job."""
+    deadline = continuous() + timeout
+    while True:
+        probe = cmd(['/bin/launchctl', 'print', 'system/' + label], timeout=5, check=False)
+        if probe.returncode != 0:
+            return True
+        if continuous() >= deadline:
+            return False
+        time.sleep(poll_interval)
+
+
+def bootstrap_launchd_service(label, plist_path, attempts=5, retry_delay=0.2):
+    """Bootstrap a LaunchDaemon plist, retrying transient launchd bootout/BTM races."""
+    last_error = ''
+    for attempt in range(1, attempts + 1):
+        proc = cmd(['/bin/launchctl', 'bootstrap', 'system', str(plist_path)], timeout=10, check=False)
+        if proc.returncode == 0:
+            return
+        last_error = (proc.stderr or proc.stdout or '').strip()
+        if attempt < attempts:
+            probe = cmd(['/bin/launchctl', 'print', 'system/' + label], timeout=5, check=False)
+            if probe.returncode == 0:
+                cmd(['/bin/launchctl', 'bootout', 'system/' + label], timeout=5, check=False)
+                wait_launchd_unloaded(label, timeout=2.0)
+            time.sleep(retry_delay * attempt)
+    raise RuntimeError(f'launchctl bootstrap {label} 失败：{last_error or "unknown error"}')
 
 
 def require_paused_installation(state, base):
@@ -132,6 +170,8 @@ def main():
 
     cmd(['/bin/launchctl', 'bootout', 'system/' + LABEL], timeout=10, check=False)
     cmd(['/bin/launchctl', 'bootout', 'system/' + LABEL + '.power'], timeout=10, check=False)
+    wait_launchd_unloaded(LABEL, timeout=5.0)
+    wait_launchd_unloaded(LABEL + '.power', timeout=5.0)
 
     for name, data in payload.items():
         target = BASE / (name + '.new')
@@ -160,8 +200,8 @@ def main():
     write_launchd_plist(power_plist, launchd_definition(LABEL + '.power'))
     write_launchd_plist(main_plist, launchd_definition(LABEL))
 
-    cmd(['/bin/launchctl', 'bootstrap', 'system', str(power_plist)])
-    cmd(['/bin/launchctl', 'bootstrap', 'system', str(main_plist)])
+    bootstrap_launchd_service(LABEL + '.power', power_plist)
+    bootstrap_launchd_service(LABEL, main_plist)
 
     deadline = continuous() + 15
     while continuous() < deadline:

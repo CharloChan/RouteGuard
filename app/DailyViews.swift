@@ -13,39 +13,45 @@ struct ApplicationsView: View {
     var cliTargets: [ProtectedApplication] { apps.filter { $0.isCLI } }
     var body: some View {
         VStack(spacing: 0) {
+            // Pin topology overview & utility actions cleanly above the scroll list (zero half-clipped card while scrolling!)
+            VStack(alignment: .leading, spacing: 9) {
+                if !apps.isEmpty {
+                    IsolationTunnelDiagram(
+                        apps: apps,
+                        exitGeo: live.exitGeo,
+                        guarded: live.phase == "GUARDED",
+                        hoveredAppName: apps.first(where: { $0.id == hoveredAppID })?.name,
+                        proxyName: live.activeProxyName
+                    )
+                }
+
+                // Single-line compact utility bar
+                HStack(alignment: .center, spacing: 6) {
+                    Spacer(minLength: 4)
+                    Button {
+                        pickCustomCLI()
+                    } label: {
+                        Label("CLI", systemImage: "terminal")
+                    }
+                    .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                    .help("添加自定义原生命令行工具（Mach-O）")
+                    .disabled(live.editingLocked || live.catalog == nil)
+
+                    Button {
+                        onAddApps()
+                    } label: {
+                        Label("添加", systemImage: "plus")
+                    }
+                    .buttonStyle(JewelProminentButtonStyle(compact: true))
+                    .disabled(live.editingLocked || live.catalog == nil)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: GuardTokens.cardGap) {
-                    if !apps.isEmpty {
-                        IsolationTunnelDiagram(
-                            apps: apps,
-                            exitGeo: live.exitGeo,
-                            guarded: live.phase == "GUARDED",
-                            hoveredAppName: apps.first(where: { $0.id == hoveredAppID })?.name,
-                            proxyName: live.activeProxyName
-                        )
-                    }
-
-                    // Single-line compact utility bar
-                    HStack(alignment: .center, spacing: 6) {
-                        Spacer(minLength: 4)
-                        Button {
-                            pickCustomCLI()
-                        } label: {
-                            Label("CLI", systemImage: "terminal")
-                        }
-                        .buttonStyle(GlassSecondaryButtonStyle(compact: true))
-                        .help("添加自定义原生命令行工具（Mach-O）")
-                        .disabled(live.editingLocked || live.catalog == nil)
-
-                        Button {
-                            onAddApps()
-                        } label: {
-                            Label("添加", systemImage: "plus")
-                        }
-                        .buttonStyle(JewelProminentButtonStyle(compact: true))
-                        .disabled(live.editingLocked || live.catalog == nil)
-                    }
-
+                VStack(alignment: .leading, spacing: 10) {
                     if !live.suggestedSiblingTargets.isEmpty && !live.editingLocked {
                         GuardCard(padding: 13, accent: theme.accent) {
                             VStack(alignment: .leading, spacing: 10) {
@@ -70,10 +76,10 @@ struct ApplicationsView: View {
 
                     if apps.isEmpty {
                         GuardCard(padding: 24) {
-                            ContentUnavailableView(
-                                "尚未添加受保护目标",
-                                systemImage: "app.badge",
-                                description: Text("可添加桌面应用或原生 CLI")
+                            ActionableEmptyState(
+                                symbol: "app.badge",
+                                title: "尚未添加受保护目标",
+                                subtitle: "可添加桌面应用或原生 CLI"
                             )
                             .frame(maxWidth: .infinity)
                         }
@@ -81,7 +87,7 @@ struct ApplicationsView: View {
                         MonolithCard {
                             VStack(alignment: .leading, spacing: 0) {
                                 if !desktopApps.isEmpty {
-                                    VStack(alignment: .leading, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 8) {
                                         HStack(spacing: 6) {
                                             Image(systemName: "macwindow")
                                                 .font(.caption.weight(.semibold))
@@ -103,7 +109,7 @@ struct ApplicationsView: View {
                                         }
                                     }
                                     .padding(.horizontal, 14)
-                                    .padding(.vertical, 13)
+                                    .padding(.vertical, 11)
                                 }
 
                                 if !desktopApps.isEmpty && !cliTargets.isEmpty {
@@ -111,7 +117,7 @@ struct ApplicationsView: View {
                                 }
 
                                 if !cliTargets.isEmpty {
-                                    VStack(alignment: .leading, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 8) {
                                         HStack(spacing: 6) {
                                             Image(systemName: "terminal")
                                                 .font(.caption.weight(.semibold))
@@ -133,15 +139,17 @@ struct ApplicationsView: View {
                                         }
                                     }
                                     .padding(.horizontal, 14)
-                                    .padding(.vertical, 13)
+                                    .padding(.vertical, 11)
                                 }
                             }
                         }
                     }
                 }
-                .padding(14)
+                .padding(.horizontal, 14)
+                .padding(.top, 2)
+                .padding(.bottom, 14)
             }
-            .scrollVerticalFade(top: 8, bottom: 18)
+            .scrollVerticalFade(top: 6, bottom: 16)
 
             ConfigurationBar(live: live)
         }
@@ -524,10 +532,19 @@ struct ApplicationChooser: View {
                     OverlappingAppStack(apps: selectedPreviewApps, guarded: false, chipSize: 20)
                         .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
-                Text("已选 \(selection.count) 项")
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(selection.isEmpty ? Color.secondary : Color.white.opacity(0.86))
-                    .contentTransition(motion ? .numericText() : .identity)
+                HStack(spacing: 0) {
+                    Text("已选 ")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(selection.isEmpty ? Color.secondary : Color.white.opacity(0.86))
+                    LiquidRollingNumber(
+                        text: "\(selection.count)",
+                        font: .caption.monospacedDigit().weight(.semibold),
+                        color: selection.isEmpty ? Color.white.opacity(0.55) : Color.white.opacity(0.94)
+                    )
+                    Text(" 项")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(selection.isEmpty ? Color.secondary : Color.white.opacity(0.86))
+                }
                 Spacer()
                 Button("应用选择") {
                     GuardHaptics.confirm()
@@ -580,6 +597,7 @@ private struct AppChooserRowButton: View {
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
     @GuardViewState private var isHovered = false
+    @GuardViewState private var isPressed = false
 
     private var disabled: Bool { !supported || atLimit }
 
@@ -629,7 +647,7 @@ private struct AppChooserRowButton: View {
                 }
                 Spacer(minLength: 8)
                 if supported {
-                    TealCheckCircle(checked: isOn, disabled: atLimit)
+                    TealCheckCircle(checked: isOn, disabled: atLimit, isPressed: isPressed, isHovered: isHovered, isCircle: false)
                 } else {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 11, weight: .medium))
@@ -637,19 +655,15 @@ private struct AppChooserRowButton: View {
                         .frame(width: 18, height: 18)
                 }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6.5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
             .background(
-                isOn ? theme.accent.opacity(0.11) : (isHovered && !disabled ? Color.primary.opacity(0.05) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                isOn ? Color.white.opacity(0.072) : (isHovered && !disabled ? Color.white.opacity(0.048) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(isOn ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 0.75)
-            )
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressTrackingButtonStyle(isPressed: $isPressed))
         .disabled(disabled)
         .onHover { inside in
             withAnimation(motion ? GuardTokens.tap : nil) { isHovered = inside }
@@ -662,8 +676,7 @@ struct ChecksPanel: View {
     @ObservedObject var live: LiveStore
     var embeddedInSheet: Bool = false
     @GuardViewState private var showEndpoints = false
-    @GuardViewState private var focusGroupIndex: Int? = nil
-    @GuardViewState private var focusTrigger = 0
+    @GuardViewState private var expandedGroups: Set<String> = []
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
 
@@ -709,92 +722,104 @@ struct ChecksPanel: View {
                 isScanning: isScanning,
                 isGuarded: live.phase == "GUARDED",
                 onSelectGroup: { gIdx in
-                    focusGroupIndex = gIdx
-                    focusTrigger += 1
+                    if CheckGroup.all.indices.contains(gIdx) {
+                        withAnimation(motion ? .spring(response: 0.34, dampingFraction: 0.72) : nil) {
+                            _ = expandedGroups.insert(CheckGroup.all[gIdx].id)
+                        }
+                    }
                 }
             )
 
-            GuardCard(padding: 14) {
-                VStack(alignment: .leading, spacing: 10) {
-                    if !embeddedInSheet {
-                        HStack(alignment: .center) {
-                            Label("防护健康矩阵", systemImage: "checklist.checked").font(.callout.weight(.semibold))
-                            if live.phase == "GUARDED" {
-                                StatusPill(
-                                    text: "\(live.passedChecksCount)/\(live.totalChecksCount)",
-                                    tint: live.failedChecksCount > 0 ? .red : theme.accent
-                                )
-                            } else if live.phase == "PAUSED" {
-                                StatusPill(text: "已暂停", tint: .secondary)
-                            }
-                            Spacer()
-                            if live.phase == "GUARDED" {
-                                Button(live.operation == "recheck" ? "复检中…" : "立即复检") {
-                                    GuardHaptics.confirm()
-                                    GuardSoundEngine.tick()
-                                    live.perform("recheck")
-                                }
-                                .buttonStyle(.plain)
-                                .font(.caption)
-                                .foregroundStyle(theme.accent)
-                                .disabled(live.showsBusy)
-                            }
-                        }
+            if !embeddedInSheet {
+                HStack(alignment: .center) {
+                    Label("防护健康矩阵", systemImage: "checklist.checked").font(.callout.weight(.semibold))
+                    if live.phase == "GUARDED" {
+                        StatusPill(
+                            text: "\(live.passedChecksCount)/\(live.totalChecksCount)",
+                            tint: live.failedChecksCount > 0 ? .red : theme.accent
+                        )
+                    } else if live.phase == "PAUSED" {
+                        StatusPill(text: "已暂停", tint: .secondary)
                     }
-                    if !live.healthAvailable { NoticeRow(message: "当前检测证据未核实") }
-                    VStack(spacing: 4) {
-                        ForEach(Array(CheckGroup.all.enumerated()), id: \.element.id) { idx, group in
-                            CheckGroupView(
-                                live: live,
-                                group: group,
-                                groupIndex: idx,
-                                externalExpandTrigger: focusGroupIndex == idx ? focusTrigger : 0
-                            )
-                            .staggeredReveal(index: idx)
-                            if group.id != CheckGroup.all.last?.id {
-                                HairlineDivider()
-                            }
+                    Spacer()
+                    if live.phase == "GUARDED" {
+                        Button(live.operation == "recheck" ? "复检中…" : "立即复检") {
+                            GuardHaptics.confirm()
+                            GuardSoundEngine.tick()
+                            live.perform("recheck")
                         }
+                        .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                        .disabled(live.showsBusy)
                     }
-                    if let endpoint = live.snapshot?.frontEndpoint {
-                        HairlineDivider()
-                        VStack(alignment: .leading, spacing: 0) {
-                            Button {
-                                withAnimation(motion ? GuardTokens.snappy : nil) { showEndpoints.toggle() }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "network")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text("链路端点与自检详情")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
-                                        .rotationEffect(.degrees(showEndpoints ? 90 : 0))
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("服务器地址不等于公网出口；自检使用独立临时 Chromium，不改动日常浏览器")
+                }
+                .padding(.horizontal, 4)
+            }
+            if !live.healthAvailable { NoticeRow(message: "当前检测证据未核实") }
 
-                            if showEndpoints {
-                                VStack(spacing: 7) {
-                                    endpointRow("前置服务器", endpoint)
-                                    endpointRow("落地服务器", live.snapshot?.landingEndpoint ?? "未读取")
-                                    endpointRow("浏览器自检", live.browserConnectionLabel)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.top, 6)
-                                .padding(.bottom, 2)
-                                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+            // `GlassAccordion variant="tiles"`: collapsed groups lie flush as ONE architectural glass slab;
+            // opening any group parts it cleanly away from its neighbors with buoyant spring overshoot!
+            let hasEndpointTile = live.snapshot?.frontEndpoint != nil
+            VStack(spacing: 0) {
+                ForEach(Array(CheckGroup.all.enumerated()), id: \.element.id) { idx, group in
+                    let isOpen = expandedGroups.contains(group.id)
+                    let prevOpen = idx > 0 && expandedGroups.contains(CheckGroup.all[idx - 1].id)
+                    let nextOpen: Bool = {
+                        if idx + 1 < CheckGroup.all.count { return expandedGroups.contains(CheckGroup.all[idx + 1].id) }
+                        return hasEndpointTile ? showEndpoints : false
+                    }()
+                    let isFirst = idx == 0
+                    let isLast = (idx == CheckGroup.all.count - 1) && !hasEndpointTile
+                    CheckGroupView(
+                        live: live,
+                        group: group,
+                        isExpanded: Binding(
+                            get: { expandedGroups.contains(group.id) },
+                            set: { open in
+                                if open { expandedGroups.insert(group.id) }
+                                else { expandedGroups.remove(group.id) }
                             }
+                        ),
+                        roundTop: isFirst || isOpen || prevOpen,
+                        roundBottom: isLast || isOpen || nextOpen,
+                        showBottomHairline: !isLast && !isOpen && !nextOpen,
+                        partTopGap: (isOpen && !isFirst) ? 10 : 0,
+                        partBottomGap: (isOpen && !isLast) ? 10 : 0
+                    )
+                    .staggeredReveal(index: idx)
+                }
+
+                if let endpoint = live.snapshot?.frontEndpoint {
+                    let prevOpen = CheckGroup.all.last.map { expandedGroups.contains($0.id) } ?? false
+                    LiquidGlassAccordion(
+                        isExpanded: $showEndpoints,
+                        roundTop: showEndpoints || prevOpen,
+                        roundBottom: true,
+                        showBottomHairline: false,
+                        partTopGap: showEndpoints ? 10 : 0,
+                        partBottomGap: 0
+                    ) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "network")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("链路端点与自检详情")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.84))
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .rotationEffect(.degrees(showEndpoints ? 90 : 0))
                         }
+                    } content: {
+                        VStack(spacing: 7) {
+                            endpointRow("前置服务器", endpoint)
+                            endpointRow("落地服务器", live.snapshot?.landingEndpoint ?? "未读取")
+                            endpointRow("浏览器自检", live.browserConnectionLabel)
+                        }
+                        .padding(.horizontal, 4)
                     }
+                    .help("服务器地址不等于公网出口；自检使用独立临时 Chromium，不改动日常浏览器")
                 }
             }
         }
@@ -813,10 +838,12 @@ struct ChecksPanel: View {
 struct CheckGroupView: View {
     @ObservedObject var live: LiveStore
     let group: CheckGroup
-    var groupIndex: Int = 0
-    var externalExpandTrigger: Int = 0
-    @GuardViewState private var expanded = false
-    @GuardViewState private var hovered = false
+    @Binding var isExpanded: Bool
+    var roundTop: Bool = true
+    var roundBottom: Bool = true
+    var showBottomHairline: Bool = false
+    var partTopGap: CGFloat = 0
+    var partBottomGap: CGFloat = 0
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
 
@@ -832,66 +859,49 @@ struct CheckGroupView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Button {
-                withAnimation(motion ? GuardTokens.snappy : nil) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 9) {
-                    if isScanning {
-                        LiveSignalBarsGlyph(active: true, emergency: failed)
-                            .scaleEffect(0.75)
-                            .frame(width: 11, height: 10)
-                    } else {
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: 7, height: 7)
-                            .shadow(color: allPassed ? theme.accent.opacity(0.65) : .clear, radius: 3)
-                    }
-                    Text(group.title)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Text(isScanning ? "检查中…" : live.groupSummary(group))
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(isScanning ? theme.accent : (failed ? Color.red : (allPassed ? theme.accent : Color.secondary)))
-                        .contentTransition(motion ? .interpolate : .identity)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .frame(width: 12)
+        LiquidGlassAccordion(
+            isExpanded: $isExpanded,
+            semanticTint: failed ? Color.red : nil,
+            roundTop: roundTop,
+            roundBottom: roundBottom,
+            showBottomHairline: showBottomHairline,
+            partTopGap: partTopGap,
+            partBottomGap: partBottomGap
+        ) {
+            HStack(spacing: 9) {
+                if isScanning {
+                    LiveSignalBarsGlyph(active: true, emergency: failed)
+                        .scaleEffect(0.75)
+                        .frame(width: 11, height: 10)
+                } else {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                        .shadow(color: allPassed ? theme.accent.opacity(0.65) : .clear, radius: 3)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 7)
-                .background(
-                    isScanning ? theme.accent.opacity(0.08) : (hovered ? Color.primary.opacity(0.05) : Color.clear),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .contentShape(Rectangle())
+                Text(group.title)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.95))
+                Spacer()
+                Text(isScanning ? "检查中…" : live.groupSummary(group))
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(isScanning ? theme.accent : (failed ? Color.red : (allPassed ? theme.accent : Color.secondary)))
+                    .contentTransition(motion ? .interpolate : .identity)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .frame(width: 12)
             }
-            .buttonStyle(.plain)
-            .onHover { hovered = $0 }
-
-            if expanded {
-                VStack(spacing: 4) {
-                    ForEach(checks) { check in
-                        CheckRow(check: check, state: live.healthAvailable ? live.checkState(check) : "unknown")
-                    }
+        } content: {
+            VStack(spacing: 4) {
+                ForEach(checks) { check in
+                    CheckRow(check: check, state: live.healthAvailable ? live.checkState(check) : "unknown")
                 }
-                .padding(.leading, 8)
-                .padding(.top, 2)
-                .padding(.bottom, 4)
-                .clipped()
-                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
             }
         }
         .onChange(of: failed, initial: true) { _, value in
-            if value { expanded = true }
-        }
-        .onChange(of: externalExpandTrigger) { _, newVal in
-            if newVal > 0 {
-                withAnimation(motion ? GuardTokens.snappy : nil) { expanded = true }
-            }
+            if value { isExpanded = true }
         }
     }
 }

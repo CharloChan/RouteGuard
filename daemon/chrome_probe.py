@@ -44,7 +44,8 @@ DIAGNOSTIC_BROWSERS = (
 )
 SUFFIX = '.routeguard.invalid'
 OBSERVATION_MS = 3000
-STARTUP_BUDGET = 15.0
+# Allow cold-starting headless Chrome even under sustained CPU/disk contention (e.g. builds/renders).
+STARTUP_BUDGET = 30.0
 # The script runs its three parts in parallel: local control <= 5.3 s, observation 3 s plus
 # getStats, DNS fetch aborted at 6 s (6.3 s measured over a stalled chain). Margin on top.
 SCRIPT_BUDGET = 10.0

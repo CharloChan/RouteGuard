@@ -10,9 +10,21 @@ import platform
 import plistlib
 import re
 import shlex
+import subprocess
 from pathlib import Path
 
 from guardlib import cmd
+
+CODESIGN_VERIFY_TIMEOUT = 30
+
+
+def _codesign_verify(path, check=True):
+    """Verify a binary's Mach-O code signature with generous large-binary budget and one retry on timeout."""
+    argv = ['/usr/bin/codesign', '--verify', '--ignore-resources', str(path)]
+    try:
+        return cmd(argv, timeout=CODESIGN_VERIFY_TIMEOUT, check=check)
+    except subprocess.TimeoutExpired:
+        return cmd(argv, timeout=CODESIGN_VERIFY_TIMEOUT, check=check)
 
 _GENERIC_BUNDLE_LEAVES = frozenset(
     {
@@ -318,6 +330,7 @@ _COMPANION_SKIP_DIRS = frozenset(
         'conversations',
         'history',
         'blobs',
+        'blob_storage',
         'local storage',
         'indexeddb',
         'code cache',
@@ -326,11 +339,31 @@ _COMPANION_SKIP_DIRS = frozenset(
         'service worker',
         'session storage',
         'shared dictionary',
+        'shared_proto_db',
+        'webstorage',
+        'file system',
+        'file-history',
+        'paste-cache',
+        'shell-snapshots',
+        'telemetry',
         'dawngraphitecache',
+        'graphitedawncache',
         'dawncache',
+        'dawnv8cache',
     }
 )
 _CODESIGN_CACHE = {}
+
+
+def _should_skip_companion_dir(name: str) -> bool:
+    if name.startswith('.'):
+        return True
+    low = name.lower()
+    if low in _COMPANION_SKIP_DIRS:
+        return True
+    if low.endswith('.noindex') and low[:-8] in _COMPANION_SKIP_DIRS:
+        return True
+    return False
 
 
 def _has_macho_magic(path: Path) -> bool:
@@ -430,20 +463,29 @@ def _discover_companion_binaries(name: str, bundle_id: str, team_id: str, main_e
         if depth > 7 or len(binaries) >= 24:
             return
         try:
-            entries = sorted(folder.iterdir(), key=lambda x: x.name)
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda x: x.name)
         except OSError:
             return
         for entry in entries:
-            if entry.is_symlink():
-                continue
-            if entry.is_dir():
-                if entry.name.startswith('.') or entry.name.lower() in _COMPANION_SKIP_DIRS:
+            try:
+                if entry.is_symlink():
                     continue
-                walk(entry, data_root, depth + 1)
+                if entry.is_dir(follow_symlinks=False):
+                    if _should_skip_companion_dir(entry.name):
+                        continue
+                    walk(Path(entry.path), data_root, depth + 1)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if not (entry.stat(follow_symlinks=False).st_mode & 0o111):
+                    continue
+            except OSError:
                 continue
-            if not _has_macho_magic(entry):
+            entry_path = Path(entry.path)
+            if not _has_macho_magic(entry_path):
                 continue
-            resolved = _canonical_path(entry)
+            resolved = _canonical_path(entry_path)
             res_str = str(resolved)
             if res_str in seen_bins or res_str == main_real:
                 continue
@@ -695,7 +737,7 @@ def inspect_cli(path, m, include_companions=True):
     if ident.startswith(FORBIDDEN_BUNDLES):
         raise ValueError('系统、代理和保护组件不能加入退出名单')
     if re.fullmatch(r'[A-Z0-9]{10}', team) and ident:
-        cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
+        _codesign_verify(resolved)
         bundle_id = ident
     else:
         team = ''
@@ -788,7 +830,7 @@ def inspect_app(path, m, include_companions=True):
         # Self-signed / ad-hoc / re-signed standalone .app: verify local signature integrity if present
         # and lock every executable strictly by exact BINARY SHA-256 in Santa (same hash-lock model as CLIs).
         if fields.get('Format') or fields.get('Signature'):
-            verify = cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(main)], timeout=10, check=False)
+            verify = _codesign_verify(main, check=False)
             if verify.returncode != 0:
                 raise ValueError('应用主程序签名校验失败，暂不支持')
         team = ''
@@ -1044,7 +1086,7 @@ def _append_companion_inventory(item_info, m, result, seen):
         c_ident = comp['identifier']
         try:
             if c_team and c_ident:
-                cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
+                _codesign_verify(resolved)
                 sha = sha256_file(resolved)
                 result.append(
                     {
@@ -1121,7 +1163,7 @@ def inventory(m=None):
                 continue
             # Verify executable code signatures; bundle resource/Finder metadata is not an execution identity.
             if item_info['teamID']:
-                cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
+                _codesign_verify(resolved)
                 fields = dict(
                     x.split('=', 1)
                     for x in cmd(['/usr/bin/codesign', '-dv', '--verbose=4', str(resolved)], timeout=5).stderr.splitlines()
@@ -1146,7 +1188,7 @@ def inventory(m=None):
                 if fields.get('Identifier', '').startswith(FORBIDDEN_BUNDLES):
                     raise RuntimeError('系统、代理和保护组件不能加入退出名单')
                 if fields.get('Format') or fields.get('Signature'):
-                    cmd(['/usr/bin/codesign', '--verify', '--ignore-resources', str(resolved)], timeout=10)
+                    _codesign_verify(resolved)
                 result.append(
                     {
                         'path': str(resolved),

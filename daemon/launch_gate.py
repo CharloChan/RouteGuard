@@ -14,10 +14,12 @@ from protected_apps import inventory, inventory_stat_signature, matches, sha256_
 
 FULL_INVENTORY_INTERVAL = 600.0
 # Periodic full santactl fileinfo re-verification while locked (stat changes trigger immediate re-check).
-EFFECTIVE_RULES_INTERVAL = 60.0
-# santactl fileinfo hashes every binary it is given; a few at a time keeps one call well inside its timeout
-# even for apps with dozens of helpers.
+EFFECTIVE_RULES_INTERVAL = 600.0
+# santactl fileinfo hashes every binary it is given; cap both count and total bytes per batch so large
+# binaries (e.g. 300+ MB CLIs) run individually inside their own timeout window.
 FILEINFO_BATCH = 6
+FILEINFO_MAX_BYTES = 128 * 1024 * 1024
+FILEINFO_TIMEOUT = 25
 
 
 class LaunchGateInventoryDrift(RuntimeError):
@@ -29,7 +31,13 @@ class LaunchGate:
         self.m=m;self.proofAt=None;self.lastEvidence=None;self.heartbeat=None;self.journal=BASE/'owned-santa-rules.json';self.catalog=BASE/'protected-executables.json'
         self._inventory_stat=None;self._last_full_inventory=0.0
         self._verified_stat=None;self._last_effective_check=0.0
-    def cli(self,*args):return cmd([str(CTL),*args],timeout=8).stdout
+    def _cmd_retry(self,argv,timeout=10,check=True):
+        """Retry once on TimeoutExpired (a single slow IPC reply under load is not a policy change)."""
+        try:return cmd(argv,timeout=timeout,check=check)
+        except subprocess.TimeoutExpired:return cmd(argv,timeout=timeout,check=check)
+    def cli(self,*args):
+        timeout=FILEINFO_TIMEOUT if args and args[0]=='fileinfo' else 10
+        return self._cmd_retry([str(CTL),*args],timeout=timeout).stdout
     def inventory_drifted(self):
         """Fast stat-only check for whether protected binaries changed on disk since prepare()."""
         if not self.catalog.exists():return False
@@ -40,16 +48,19 @@ class LaunchGate:
         return current is None or current!=self._inventory_stat
     def available(self):
         if not CTL.is_file():raise RuntimeError('Santa 尚未安装')
-        lines=cmd(['/usr/bin/systemextensionsctl','list'],timeout=4).stdout.splitlines()
+        lines=self._cmd_retry(['/usr/bin/systemextensionsctl','list'],timeout=6).stdout.splitlines()
         if not any(TEAM in x and EXT in x and '[activated enabled]' in x for x in lines):raise RuntimeError('Santa 系统扩展尚未批准或未运行')
         state=json.loads(self.cli('status','--json'))
+        if state.get('daemon',{}).get('mode') is None:
+            time.sleep(0.2)
+            state=json.loads(self.cli('status','--json'))
         if state.get('daemon',{}).get('mode')!='Monitor':raise RuntimeError('Santa must be in Monitor mode; other policy is not modified')
         if state.get('daemon',{}).get('static_rules',0):raise RuntimeError('external Santa static rules present')
         return state
     def exported(self):
         target=BASE/f'santa-rule-readback.{os.getpid()}.{threading.get_ident()}.json';target.unlink(missing_ok=True)
         try:
-            result=cmd([str(CTL),'rule','--export',str(target)],timeout=8,check=False)
+            result=self._cmd_retry([str(CTL),'rule','--export',str(target)],timeout=10,check=False)
             if result.returncode:
                 if result.returncode==1 and 'No rules to export.' in result.stdout+result.stderr:
                     stats=json.loads(self.cli('status','--json'))
@@ -238,12 +249,24 @@ class LaunchGate:
                 self._verified_stat=current_stat
                 self._last_effective_check=now
         return True
+    @staticmethod
+    def _fileinfo_batches(paths):
+        batches=[];batch=[];batch_bytes=0
+        for p in paths:
+            try:size=os.path.getsize(p)
+            except OSError:size=0
+            if batch and (len(batch)>=FILEINFO_BATCH or batch_bytes+size>FILEINFO_MAX_BYTES):
+                batches.append(batch);batch=[];batch_bytes=0
+            batch.append(p);batch_bytes+=size
+            if size>=FILEINFO_MAX_BYTES:
+                batches.append(batch);batch=[];batch_bytes=0
+        if batch:batches.append(batch)
+        return batches
     def effective_rules(self,paths):
-        """Santa's effective rule for each path, asked in small batches. A batch that only timed out is
-        asked once more (a slow answer is not a changed rule); a second timeout fails the check."""
+        """Santa's effective rule for each path, asked in size- and count-bounded batches. A batch that only
+        timed out is asked once more (a slow answer is not a changed rule); a second timeout fails the check."""
         values=[]
-        for i in range(0,len(paths),FILEINFO_BATCH):
-            batch=paths[i:i+FILEINFO_BATCH]
+        for batch in self._fileinfo_batches(paths):
             try:out=self.cli('fileinfo','--json','--key','Rule',*batch)
             except subprocess.TimeoutExpired:out=self.cli('fileinfo','--json','--key','Rule',*batch)
             values+=json.loads(out)

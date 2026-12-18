@@ -389,6 +389,101 @@ class DescendantKillAndCompanionPrefixTests(unittest.TestCase):
         self.assertIn((201, signal.SIGKILL), signals_sent)
         self.assertFalse(any(pid == 999 for pid, _ in signals_sent))
 
+    def test_stop_protected_apps_defers_helpers_while_main_app_quits_gracefully(self):
+        import signal
+
+        manifest = {
+            'uid': 501,
+            'apps': [
+                {'path': '/Applications/Claude.app', 'executable': '/Applications/Claude.app/Contents/MacOS/Claude'},
+                {'path': '/Applications/Other.app', 'executable': '/Applications/Other.app/Contents/MacOS/Other'},
+            ],
+        }
+        live = {
+            300: '/Applications/Claude.app/Contents/MacOS/Claude',
+            301: '/Applications/Claude.app/Contents/Frameworks/Claude Helper (GPU).app/Contents/MacOS/Claude Helper (GPU)',
+            401: '/Applications/Other.app/Contents/Frameworks/Other Helper.app/Contents/MacOS/Other Helper',
+        }
+        signals_sent = []
+        clock = [100.0]
+
+        def fake_continuous():
+            return clock[0]
+
+        def fake_sleep(dt):
+            clock[0] += 0.2
+            # Simulate Claude finishing onQuitCleanup after ~0.2s and cleanly closing its GPU Helper.
+            if clock[0] >= 100.2 and (300, signal.SIGTERM) in signals_sent:
+                live.pop(300, None)
+                live.pop(301, None)
+
+        def fake_kill(pid, sig):
+            signals_sent.append((pid, sig))
+            if pid == 401 and sig == signal.SIGTERM:
+                live.pop(401, None)
+
+        with patch('guardlib.processes', side_effect=lambda: dict(live)), patch(
+            'guardlib.protected_descendants', return_value={}
+        ), patch('guardlib._process_ttys', return_value=set()), patch(
+            'guardlib.continuous', side_effect=fake_continuous
+        ), patch('guardlib.time.sleep', side_effect=fake_sleep), patch(
+            'guardlib.os.kill', side_effect=fake_kill
+        ):
+            res = guardlib.stop_protected_apps(manifest)
+
+        self.assertTrue(res['stableZero'])
+        self.assertIn((300, signal.SIGTERM), signals_sent)
+        self.assertIn((401, signal.SIGTERM), signals_sent)
+        # GPU Helper must NOT be killed prematurely while Claude main is shutting down cleanly.
+        self.assertFalse(any(pid == 301 for pid, _ in signals_sent))
+
+    def test_stop_protected_apps_force_kills_hung_main_and_helpers_after_grace(self):
+        import signal
+
+        manifest = {
+            'uid': 501,
+            'apps': [
+                {'path': '/Applications/Claude.app', 'executable': '/Applications/Claude.app/Contents/MacOS/Claude'},
+            ],
+        }
+        live = {
+            310: '/Applications/Claude.app/Contents/MacOS/Claude',
+            311: '/Applications/Claude.app/Contents/Frameworks/Claude Helper (GPU).app/Contents/MacOS/Claude Helper (GPU)',
+        }
+        events = []
+        clock = [100.0]
+
+        def fake_continuous():
+            return clock[0]
+
+        def fake_sleep(dt):
+            clock[0] += 0.3
+
+        def fake_kill(pid, sig):
+            events.append((round(clock[0] - 100.0, 2), pid, sig))
+            if sig == signal.SIGKILL:
+                live.pop(pid, None)
+
+        with patch('guardlib.processes', side_effect=lambda: dict(live)), patch(
+            'guardlib.protected_descendants', return_value={}
+        ), patch('guardlib._process_ttys', return_value=set()), patch(
+            'guardlib.continuous', side_effect=fake_continuous
+        ), patch('guardlib.time.sleep', side_effect=fake_sleep), patch(
+            'guardlib.os.kill', side_effect=fake_kill
+        ):
+            res = guardlib.stop_protected_apps(manifest)
+
+        self.assertTrue(res['stableZero'])
+        self.assertEqual(res['remaining'], [])
+        # Main receives SIGTERM at t=0; GPU helper is NEVER hit with SIGTERM while main is alive.
+        # At force_kill_at (>=2.6s), main is SIGKILL'd FIRST, and GPU helper is SIGKILL'd strictly after main exits!
+        self.assertIn((0.0, 310, signal.SIGTERM), events)
+        self.assertFalse(any(pid == 311 and sig == signal.SIGTERM for _, pid, sig in events))
+        main_kill = next(t for t, pid, sig in events if pid == 310 and sig == signal.SIGKILL)
+        helper_kill = next(t for t, pid, sig in events if pid == 311 and sig == signal.SIGKILL)
+        self.assertGreaterEqual(main_kill, 2.6)
+        self.assertGreater(helper_kill, main_kill)
+
     def test_discovers_same_team_private_node_runtime_and_generalizes_versioned_companion_prefixes(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
@@ -695,6 +790,33 @@ class DescendantKillAndCompanionPrefixTests(unittest.TestCase):
             self.assertFalse(items[str(app_exec)].get('companion', False))
             self.assertFalse(items[str(cli_current)].get('companion', False))
             self.assertTrue(items[str(cli_old)].get('companion', False))
+
+    def test_companion_discovery_skips_noindex_and_chromium_cache_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            data_root = home / 'Library/Application Support/Claude'
+            # Executable inside Cache.noindex and GraphiteDawnCache must be ignored without descending.
+            cached_exec = data_root / 'Cache.noindex/f_00001'
+            dawn_exec = data_root / 'GraphiteDawnCache/data_0'
+            real_exec = data_root / 'claude-code-fixed/a/claude.app/Contents/MacOS/claude'
+            for path in (cached_exec, dawn_exec, real_exec):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'\xcf\xfa\xed\xfe' + b'\x00' * 32)
+                path.chmod(0o755)
+
+            with patch('protected_apps._is_macho_executable', return_value=True), patch(
+                'protected_apps._cached_codesign_identity', return_value=('Q6L2SF6YDW', 'com.anthropic.claude-code')
+            ):
+                bins, prefs = protected_apps._discover_companion_binaries(
+                    'Claude',
+                    'com.anthropic.claudefordesktop',
+                    'Q6L2SF6YDW',
+                    '/Applications/Claude.app/Contents/MacOS/Claude',
+                    home,
+                    '/Applications/Claude.app/Contents/',
+                )
+            self.assertEqual([str(b['path']) for b in bins], [str(real_exec)])
+            self.assertEqual(prefs, [str(data_root / 'claude-code-fixed') + '/'])
 
 
 if __name__ == '__main__':

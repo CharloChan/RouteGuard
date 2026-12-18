@@ -32,6 +32,10 @@ struct UnifiedGuardView: View {
     @AppStorage(OnboardingStore.completedKey) private var firstUseTourCompleted = false
     @Environment(\.accessibilityReduceMotion) private var systemQuiet
     @GuardViewState private var activeDrawer: SanctuaryDrawer? = nil
+    @GuardViewState private var presentedDrawer: SanctuaryDrawer? = nil
+    @GuardViewState private var drawerPresented = false
+    @GuardViewState private var drawerCloseTask: Task<Void, Never>? = nil
+    @GuardViewState private var drawerNavDirection: Int = 0
     @GuardViewState private var reviewReturnDrawer: SanctuaryDrawer? = nil
     @GuardViewState private var drawerDragProgress: CGFloat = 0
     @GuardViewState private var settingsTab = 0
@@ -52,6 +56,10 @@ struct UnifiedGuardView: View {
     @GuardViewState private var holdReleaseProgress: CGFloat = 0
     @GuardViewState private var jetBanking = false
     @GuardViewState private var appsStripHovered = false
+    @GuardViewState private var toastRippleTrigger = 0
+    @GuardViewState private var glassSweepTrigger = 0
+    @GuardViewState private var windowVisible = true
+    @StateObject private var popupController = LiquidPopupController()
 
     var motion: Bool { !quiet && !systemQuiet }
     private var theme: FlightDeckTheme { FlightDeckTheme(rawValue: themeID) ?? .airbus }
@@ -136,15 +144,30 @@ struct UnifiedGuardView: View {
     }
 
     var body: some View {
-        let dragP = activeDrawer != nil ? drawerDragProgress : 1.0
-        let bgScale: CGFloat = activeDrawer != nil ? (0.946 + 0.054 * dragP) : 1.0
-        let bgBlur: CGFloat = activeDrawer != nil ? (2.6 * (1 - dragP)) : 0
-        let bgOpacity: Double = activeDrawer != nil ? (0.68 + 0.32 * Double(dragP)) : 1.0
+        // Single unified presentation factor (`0` = fully closed, `1` = fully open) so opening, dragging & closing NEVER jump!
+        let effOpen: CGFloat = drawerPresented ? max(0, 1.0 - drawerDragProgress) : 0.0
+        let bgScale: CGFloat = 1.0 - 0.036 * effOpen
+        let bgOpacity: Double = 1.0 - 0.32 * Double(effOpen)
 
         ZStack(alignment: .bottom) {
-            // Layer 0: Deep Night Avionics Canvas Base
+            // Layer 0: Deep Night Avionics Base + Status-Aware Atmospheric Light Field (gives translucent glass real light to refract)
             theme.night.ignoresSafeArea()
-            FilmGrainOverlay(opacity: 0.024).ignoresSafeArea()
+            LiquidAtmosphereBackdrop(
+                accent: passAccentColor,
+                secondary: theme.atmosphere,
+                active: isGuarded || isStarting || emergency || isLocked,
+                alert: emergency || tourFaultPreview
+            )
+            .ignoresSafeArea()
+            .animation(motion ? GuardTokens.smooth : nil, value: live.phase)
+            if emergency || tourFaultPreview {
+                // Full-window emergency edge vignette (never clipped at stageHeight or titlebar!)
+                RadialGradient(colors: [.clear, theme.danger.opacity(0.28)], center: UnitPoint(x: 0.5, y: 0.36), startRadius: 115, endRadius: 430)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+            FilmGrainOverlay(opacity: 0.022).ignoresSafeArea()
             WindowChromeConfigurator().frame(width: 0, height: 0)
 
             // Layer 1: Flight Deck Main Stage (Recedes smoothly in depth during Vaul Drawer drag!)
@@ -201,15 +224,6 @@ struct UnifiedGuardView: View {
                         .padding(.top, 9)
                     }
                 }
-                .overlay {
-                    // A fault tints the edges of the stage red (also during Step 5 sandbox fault preview).
-                    if emergency || tourFaultPreview {
-                        RadialGradient(colors: [.clear, theme.danger.opacity(0.32)], center: .center, startRadius: 110, endRadius: 330)
-                            .allowsHitTesting(false)
-                            .transition(.opacity)
-                    }
-                }
-                .animation(motion ? GuardTokens.smooth : nil, value: emergency || tourFaultPreview)
                 .frame(height: stageHeight)
                 .animation(motion ? GuardTokens.smooth : nil, value: stageHeight)
 
@@ -219,11 +233,11 @@ struct UnifiedGuardView: View {
                     .padding(.bottom, 14)
                     .padding(.top, -4)
             }
-            .scaleEffect(launched ? bgScale : 0.965)
+            .ignoresSafeArea(.container, edges: .top)
+            .scaleEffect(launched ? bgScale : 0.968)
             .opacity(launched ? bgOpacity : 0)
-            .blur(radius: launched ? bgBlur : 5.5)
-            .allowsHitTesting(activeDrawer == nil)
-            .animation(drawerDragProgress > 0 ? nil : (motion ? GuardTokens.snappy : nil), value: activeDrawer != nil)
+            .allowsHitTesting(!drawerPresented && presentedDrawer == nil)
+            .animation(motion ? .spring(response: 0.42, dampingFraction: 0.88) : nil, value: launched)
 
             // Layer 1.5: Stage 4 Pre-Flight Readiness Checklist (only when preflightReport reports missing prerequisites)
             if showsPreflight, let report = live.preflightReport {
@@ -241,15 +255,15 @@ struct UnifiedGuardView: View {
                 .zIndex(35)
             }
 
-            // Layer 2: Vaul Asymmetric Draggable Family Drawer
-            if let drawer = activeDrawer {
+            // Layer 2: Driven Overlay Host (Drawer stays mounted until slide-out completes; Dialog runs 150ms scale-out!)
+            if let drawer = presentedDrawer {
                 drawerView(for: drawer)
                     .zIndex(40)
             }
         }
         // Layer 1.8: Stage 5 6-Step Interactive HUD Tour using live AnchorPreference exact bounds!
         .overlayPreferenceValue(TourSpotlightAnchorKey.self) { anchors in
-            if tourStep != nil && activeDrawer == nil && !showsPreflight {
+            if tourStep != nil && activeDrawer == nil && presentedDrawer == nil && !showsPreflight {
                 FirstUseTourOverlay(
                     step: $tourStep,
                     anchors: anchors,
@@ -267,60 +281,60 @@ struct UnifiedGuardView: View {
                 .transition(.opacity)
             }
         }
-        // Layer 3: Dynamic Island Floating Toast / Alert
+        // Layer 3: 1:1 `glass-toast.tsx` Dynamic Island Presenter (ARRIVE spring + LEAVE in-place blur/scale dissolve)
         .overlay(alignment: .top) {
-            if !live.connectionError.isEmpty || !live.error.isEmpty {
-                DynamicIslandPill(
-                    message: readableReason(live.connectionError.isEmpty ? live.error : live.connectionError),
-                    isAlert: true,
-                    onDismiss: live.connectionError.isEmpty ? { live.error = "" } : nil
-                )
-                .padding(.top, activeDrawer != nil ? 14 : 48)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(70)
-            } else if !live.toastMessage.isEmpty {
-                DynamicIslandPill(
-                    message: live.toastMessage,
-                    isAlert: false,
-                    onDismiss: { live.toastMessage = "" },
-                    onHover: { live.holdToast($0) }
-                )
-                .padding(.top, activeDrawer != nil ? 14 : 48)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(70)
-            }
+            let hasAlert = !live.connectionError.isEmpty || !live.error.isEmpty
+            let activeMessage = hasAlert
+                ? readableReason(live.connectionError.isEmpty ? live.error : live.connectionError)
+                : live.toastMessage
+            LiquidToastPresenter(
+                message: activeMessage,
+                isAlert: hasAlert,
+                canDismiss: !hasAlert || live.connectionError.isEmpty,
+                topPadding: 52,
+                rippleTrigger: toastRippleTrigger,
+                rippleTint: hasAlert ? Color.orange : theme.accent,
+                onDismiss: {
+                    if hasAlert {
+                        if live.connectionError.isEmpty { live.error = "" }
+                    } else {
+                        live.toastMessage = ""
+                    }
+                },
+                onHover: { inside in
+                    if !hasAlert { live.holdToast(inside) }
+                }
+            )
+            .zIndex(70)
         }
         .floatingTipLayer()
+        .background(WindowOcclusionObserver(isVisible: $windowVisible))
+        .overlay(LiquidPopupHostOverlay(controller: popupController))
+        .coordinateSpace(name: "liquidPopupSpace")
+        .environment(\.liquidPopupController, popupController)
         .environment(\.guardMotion, motion)
+        .environment(\.guardWindowVisible, windowVisible)
         .environment(\.flightDeckTheme, theme)
         .environment(\.colorScheme, .dark)
         .frame(width: GuardTokens.podWidth, height: GuardTokens.podHeight)
         .animation(motion ? GuardTokens.smooth : nil, value: themeID)
         .overlay {
-            // Changing the theme sends one band of light across the window.
-            if motion {
-                GeometryReader { geo in
-                    let sweepWidth = geo.size.width
-                    LinearGradient(colors: [.clear, .white.opacity(0.16), .clear], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: sweepWidth * 0.45)
-                        .rotationEffect(.degrees(12))
-                        .keyframeAnimator(initialValue: -1.0, trigger: themeID) { content, x in
-                            content.offset(x: sweepWidth * x).opacity(abs(x) < 1 ? 1 : 0)
-                        } keyframes: { _ in
-                            KeyframeTrack {
-                                LinearKeyframe(-0.6, duration: 0.01)
-                                CubicKeyframe(1.3, duration: 0.7)
-                                LinearKeyframe(-1.0, duration: 0.01)
-                            }
-                        }
-                }
-                .allowsHitTesting(false)
-            }
+            // Ceremonial GlassSweep prismatic refraction wave on GUARDED lock-in & theme changes
+            LiquidGlassSweepOverlay(
+                trigger: glassSweepTrigger,
+                primary: theme.accent,
+                secondary: theme.atmosphere
+            )
         }
-        .animation(motion ? GuardTokens.snappy : nil, value: activeDrawer)
-        .animation(motion ? GuardTokens.snappy : nil, value: live.toastMessage)
-        .animation(motion ? GuardTokens.snappy : nil, value: live.error)
-        .animation(motion ? GuardTokens.snappy : nil, value: live.connectionError)
+        .onChange(of: themeID) { _, _ in
+            if motion { glassSweepTrigger += 1 }
+        }
+        .onChange(of: live.toastMessage) { prev, next in
+            if !next.isEmpty && next != prev { triggerToastGather() }
+        }
+        .onChange(of: live.error) { prev, next in
+            if !next.isEmpty && next != prev { triggerToastGather() }
+        }
         .onAppear {
             if let preview = previewTourStep, tourStep == nil {
                 tourStep = preview
@@ -525,12 +539,32 @@ struct UnifiedGuardView: View {
                                 Image(systemName: emergency ? "exclamationmark.shield.fill" : (isLocked ? "lock.shield.fill" : (isSleep ? "moon.zzz.fill" : (isGuarded ? "lock.shield.fill" : "shield.lefthalf.filled"))))
                                     .font(.system(size: 14.5, weight: .semibold))
                                     .foregroundStyle(passAccentColor)
-                                    .shadow(color: passAccentColor.opacity(isGuarded || emergency || isLocked ? 0.48 : 0.22), radius: 5)
+                                    .shadow(color: passAccentColor.opacity(isGuarded || emergency || isLocked ? 0.56 : 0.24), radius: 6)
                                     .contentTransition(motion ? .symbolEffect(.replace) : .identity)
                                     .scaleEffect(jetBanking ? 1.14 : 1.0)
-                                    .frame(width: 32, height: 32)
-                                    .background(Color.white.opacity(0.055), in: Circle())
-                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.8))
+                                    .frame(width: 33, height: 33)
+                                    .background {
+                                        ZStack {
+                                            Circle().fill(Color.white.opacity(0.075))
+                                            Circle().fill(
+                                                LinearGradient(
+                                                    colors: [Color.white.opacity(0.24), Color.white.opacity(0.02), passAccentColor.opacity(0.10)],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                )
+                                            )
+                                        }
+                                    }
+                                    .overlay(
+                                        LiquidFresnelRim(
+                                            shape: Circle(),
+                                            tint: (emergency || isLocked) ? passAccentColor : .white,
+                                            intensity: isGuarded || emergency || isLocked ? 1.05 : 0.78,
+                                            chromatic: emergency || isLocked,
+                                            lineWidth: 0.9
+                                        )
+                                    )
+                                    .shadow(color: passAccentColor.opacity(isGuarded || emergency ? 0.22 : 0.08), radius: 6, y: 2)
                             }
                             .buttonStyle(CockpitKeyPressStyle())
                             .accessibilityLabel(isGuarded ? "立即复检全部防护" : "检查并启动线路保护")
@@ -625,8 +659,11 @@ struct UnifiedGuardView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: isGuarded ? "lock.fill" : (isLocked ? "lock.shield" : "lock.open"))
                                     .font(.system(size: 10, weight: .semibold))
-                                Text(isGuarded ? "已生效" : (isLocked ? "已拦截" : "未生效"))
-                                    .font(.system(size: 13, weight: .semibold))
+                                LiquidGlassSwapText(
+                                    isGuarded ? "已生效" : (isLocked ? "已拦截" : "未生效"),
+                                    font: .system(size: 13, weight: .semibold),
+                                    color: isGuarded ? theme.accent : (isLocked ? Color.orange : .white.opacity(0.68))
+                                )
                             }
                             .foregroundStyle(isGuarded ? theme.accent : (isLocked ? Color.orange : .white.opacity(0.68)))
                         }
@@ -644,69 +681,71 @@ struct UnifiedGuardView: View {
                 .offset(y: launched ? 0 : 7)
                 .animation(motion ? GuardTokens.snappy.delay(0.08) : nil, value: launched)
 
-                // Band 3: Protected Targets Strip + Cockpit Awake Overhead Switch
-                HStack(spacing: 10) {
-                    Button { openDrawer(.apps) } label: {
-                        HStack(spacing: 9) {
-                            if live.selectedApplications.isEmpty {
-                                Image(systemName: "app.badge.plus")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.45))
-                                    .frame(width: 26, height: 26)
-                            } else {
-                                OverlappingAppStack(apps: live.selectedApplications, guarded: isGuarded, chipSize: 23)
-                            }
-                            VStack(alignment: .leading, spacing: 1.5) {
-                                HStack(spacing: 4) {
-                                    Text("\(live.selectedApplications.count) 项受保护")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.white.opacity(0.94))
-                                    if live.companionTotalCount > 0 {
-                                        Text("+\(live.companionTotalCount) 辅助程序")
-                                            .font(.system(size: 10, weight: .medium))
+                // Band 3: Airy Unboxed Protected Targets Strip + Full-Capsule Cockpit Awake Key
+                VStack(spacing: 0) {
+                    HairlineDivider()
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    HStack(spacing: 10) {
+                        Button { openDrawer(.apps) } label: {
+                            HStack(spacing: 9) {
+                                if live.selectedApplications.isEmpty {
+                                    Image(systemName: "app.badge.plus")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.45))
+                                        .frame(width: 26, height: 26)
+                                } else {
+                                    OverlappingAppStack(apps: live.selectedApplications, guarded: isGuarded, chipSize: 23)
+                                }
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    HStack(spacing: 4) {
+                                        Text("\(live.selectedApplications.count) 项受保护")
+                                            .font(.system(size: 11.5, weight: .semibold))
                                             .monospacedDigit()
-                                            .foregroundStyle(.white.opacity(0.42))
+                                            .foregroundStyle(.white.opacity(0.94))
+                                        if live.companionTotalCount > 0 {
+                                            Text("+\(live.companionTotalCount) 辅助程序")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .monospacedDigit()
+                                                .foregroundStyle(.white.opacity(0.42))
+                                        }
+                                    }
+                                    HStack(spacing: 3) {
+                                        let namesPreview = protectedTargetsSubtitle
+                                        Text(namesPreview)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.white.opacity(appsStripHovered ? 0.80 : 0.52))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.white.opacity(appsStripHovered ? 0.72 : 0.36))
+                                            .offset(x: appsStripHovered && motion ? 2.5 : 0)
                                     }
                                 }
-                                HStack(spacing: 3) {
-                                    let namesPreview = protectedTargetsSubtitle
-                                    Text(namesPreview)
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(.white.opacity(appsStripHovered ? 0.78 : 0.52))
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.white.opacity(appsStripHovered ? 0.68 : 0.36))
-                                        .offset(x: appsStripHovered && motion ? 2.5 : 0)
-                                }
+                                Spacer(minLength: 2)
                             }
-                            Spacer(minLength: 2)
+                            .padding(.vertical, 4)
+                            .padding(.horizontal, 6)
+                            .background(appsStripHovered ? Color.white.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         }
-                        .padding(.vertical, 2)
-                        .padding(.horizontal, 3)
-                        .background(appsStripHovered ? Color.white.opacity(0.05) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { inside in
-                        withAnimation(motion ? GuardTokens.tap : nil) { appsStripHovered = inside }
-                    }
-                    .help("管理受保护应用与原生 CLI")
+                        .buttonStyle(.plain)
+                        .onHover { inside in
+                            withAnimation(motion ? GuardTokens.tap : nil) { appsStripHovered = inside }
+                        }
+                        .help("管理受保护应用与原生 CLI")
 
-                    CockpitAwakeKey(
-                        isOn: live.snapshot?.keepAwake == true,
-                        isGuarded: isGuarded,
-                        disabled: !live.connected || live.showsBusy
-                    ) {
-                        live.setKeepAwake(!(live.snapshot?.keepAwake == true))
+                        CockpitAwakeKey(
+                            isOn: live.snapshot?.keepAwake == true,
+                            isGuarded: isGuarded,
+                            disabled: !live.connected || live.showsBusy
+                        ) {
+                            live.setKeepAwake(!(live.snapshot?.keepAwake == true))
+                        }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8.5)
-                .background(Color.white.opacity(0.032), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.075), lineWidth: 0.75))
-                .padding(.horizontal, 13)
                 .opacity(launched ? 1 : 0)
                 .offset(y: launched ? 0 : 7)
                 .animation(motion ? GuardTokens.snappy.delay(0.12) : nil, value: launched)
@@ -736,14 +775,17 @@ struct UnifiedGuardView: View {
                             if tourStep == .armProtection {
                                 firstUseTourCompleted = true
                                 tourFaultPreview = false
-                                withAnimation(motion ? GuardTokens.smooth : nil) { tourStep = nil }
+                                var noAnim = Transaction()
+                                noAnim.disablesAnimations = true
+                                withTransaction(noAnim) { tourStep = nil }
                             }
                             live.requestArm()
                         },
                         onPause: { live.perform("pause") },
                         onReconnect: { Task { await live.refresh() } },
                         onReleaseProgress: { holdReleaseProgress = $0 },
-                        pausing: live.operation == "pause"
+                        pausing: live.operation == "pause",
+                        finishingSuccess: finishingSteps
                     )
                     if isLocked && live.canPause {
                         Button {
@@ -752,13 +794,15 @@ struct UnifiedGuardView: View {
                         } label: {
                             Text("解锁暂停")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.86))
-                                .padding(.horizontal, 12)
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 13)
                                 .frame(height: 46)
-                                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.85))
+                                .background(Color.white.opacity(0.085), in: Capsule())
+                                .overlay(
+                                    LiquidFresnelRim(shape: Capsule(), tint: .white, intensity: 0.72, chromatic: false, lineWidth: 0.85)
+                                )
                         }
-                        .buttonStyle(CockpitKeyPressStyle())
+                        .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, wobbleScale: 0.85, pullEnabled: true))
                         .help("解除受保护应用的启动锁定并回到待命状态")
                     }
                 }
@@ -769,43 +813,72 @@ struct UnifiedGuardView: View {
                 .offset(y: launched ? 0 : 7)
                 .animation(motion ? GuardTokens.snappy.delay(0.16) : nil, value: launched)
             }
-            .background(
-                LinearGradient(colors: [theme.passTop, theme.passBottom], startPoint: .top, endPoint: .bottom)
-                    .clipShape(passShape)
-            )
+            .background {
+                ZStack {
+                    LiquidVisualEffectBackdrop(material: .hudWindow, blendingMode: .withinWindow)
+                    LinearGradient(
+                        colors: [theme.passTop.opacity(0.68), theme.passBottom.opacity(0.79)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    // Curved smoked-glass dome sheen catching the overhead globe light
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.12),
+                            Color.white.opacity(0.025),
+                            .clear,
+                            passAccentColor.opacity(isGuarded || emergency || isLocked ? 0.085 : 0.025),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+            }
+            .clipShape(passShape)
             .overlay(
                 // Foreground pointer-tracking holographic foil sheen: never drops hover over child buttons
                 // and glides seamlessly across RecoveryPanel ("故障处理与恢复") and every sub-panel!
                 BoardingPassFoilOverlay(
-                    foil: emergency ? theme.danger.opacity(0.17) : (isLocked ? Color.orange.opacity(0.16) : (isSleep ? Color(red: 0.49, green: 0.83, blue: 0.99).opacity(0.16) : theme.foil)),
+                    foil: emergency ? theme.danger.opacity(0.18) : (isLocked ? Color.orange.opacity(0.17) : (isSleep ? Color(red: 0.49, green: 0.83, blue: 0.99).opacity(0.17) : theme.foil)),
                     enabled: activeDrawer == nil && tourStep == nil && !showsPreflight
                 )
                 .clipShape(passShape)
             )
             .overlay(
-                // Top Specular Metal Ridge
-                LinearGradient(colors: [.clear, .white.opacity(0.32), .clear], startPoint: .leading, endPoint: .trailing)
+                // Top Specular Crystal Ridge
+                LinearGradient(colors: [.clear, .white.opacity(0.42), .clear], startPoint: .leading, endPoint: .trailing)
                     .frame(height: 1)
-                    .padding(.horizontal, 22),
+                    .padding(.horizontal, 20),
                 alignment: .top
             )
             .overlay(
-                passShape.strokeBorder(
-                    emergency ? theme.danger.opacity(0.45) : (isLocked ? Color.orange.opacity(0.38) : (isGuarded ? theme.accent.opacity(0.24) : Color.white.opacity(0.15))),
-                    lineWidth: 0.9
+                LiquidFresnelRim(
+                    shape: passShape,
+                    tint: emergency ? theme.danger : (isLocked ? Color.orange : .white),
+                    intensity: emergency || isLocked ? 1.12 : 0.94,
+                    chromatic: emergency || isLocked,
+                    lineWidth: 0.95
                 )
             )
             .overlay(
                 BoardingPassBorderSweep(trigger: borderSweepTrigger, notchY: 88)
             )
-            .shadow(color: .black.opacity(0.68), radius: 22, y: 12)
+            .shadow(color: emergency ? theme.danger.opacity(0.20) : .clear, radius: 20, y: 6)
+            .shadow(color: .black.opacity(0.58), radius: 24, y: 12)
         }
     }
 
     private func celebrateLockIn() {
         borderSweepTrigger += 1
+        glassSweepTrigger += 1
         pingTrigger += 1
         GuardSoundEngine.lockConfirm()
+    }
+
+    /// Outward pure-refraction toast crest ripple (matches `glass-gather.ts` without shifting/shrinking the whole cockpit).
+    private func triggerToastGather() {
+        guard motion else { return }
+        toastRippleTrigger += 1
     }
 
     private func toggleTourFaultPreview() {
@@ -842,10 +915,10 @@ struct UnifiedGuardView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
         } else if isStarting || startRibbonHeld {
             StartProgress(live: live, finished: finishingSteps)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(theme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.accent.opacity(0.28), lineWidth: 0.75))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color(red: 0.14, green: 0.148, blue: 0.165).opacity(0.54), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(LiquidFresnelRim(shape: RoundedRectangle(cornerRadius: 12, style: .continuous), tint: .white, intensity: 0.66, chromatic: false, lineWidth: 0.8))
                 .transition(.opacity.combined(with: .move(edge: .top)))
         } else if live.phase == "PAUSED" && live.dirty && live.candidateState != "ready" {
             HStack(spacing: 8) {
@@ -859,10 +932,10 @@ struct UnifiedGuardView: View {
                 Button("去检查") { openDrawer(.route) }
                     .buttonStyle(GlassSecondaryButtonStyle(compact: true))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color(red: 0.14, green: 0.148, blue: 0.165).opacity(0.56), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(LiquidFresnelRim(shape: RoundedRectangle(cornerRadius: 12, style: .continuous), tint: .white, intensity: 0.66, chromatic: false, lineWidth: 0.8))
         } else if live.connected && !live.dailyReady && LiveStore.hasBundledBackendInstaller {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
@@ -881,10 +954,10 @@ struct UnifiedGuardView: View {
                 .buttonStyle(GlassSecondaryButtonStyle(compact: true))
                 .disabled(live.installingBackend || live.phase != "PAUSED")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7.5)
+            .background(Color(red: 0.14, green: 0.148, blue: 0.165).opacity(0.56), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(LiquidFresnelRim(shape: RoundedRectangle(cornerRadius: 12, style: .continuous), tint: .white, intensity: 0.66, chromatic: false, lineWidth: 0.8))
         } else if ["PAUSED", "ORDINARY_LOCKED"].contains(live.phase), let reason = live.startBlockReason {
             HStack(spacing: 7) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -902,10 +975,10 @@ struct UnifiedGuardView: View {
                     .buttonStyle(GlassSecondaryButtonStyle(compact: true))
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7.5)
+            .background(Color(red: 0.14, green: 0.148, blue: 0.165).opacity(0.56), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(LiquidFresnelRim(shape: RoundedRectangle(cornerRadius: 12, style: .continuous), tint: .white, intensity: 0.66, chromatic: false, lineWidth: 0.8))
         }
     }
 
@@ -968,18 +1041,80 @@ struct UnifiedGuardView: View {
         }
     }
 
+    private func isCenteredDialog(_ drawer: SanctuaryDrawer) -> Bool {
+        drawer == .confirmArm || drawer == .confirmPause || drawer == .savePreset
+    }
+
+    private func navRank(for drawer: SanctuaryDrawer) -> Int {
+        switch drawer {
+        case .pickNode, .pickApps, .savePreset, .reviewCandidate: return 1
+        default: return 0
+        }
+    }
+
+    private func syncPageForDrawer(_ drawer: SanctuaryDrawer) {
+        switch drawer {
+        case .route, .pickNode, .savePreset:
+            if live.page != .routes { live.page = .routes }
+        case .apps, .pickApps:
+            if live.page != .applications { live.page = .applications }
+        case .activity:
+            if live.page != .activity { live.page = .activity }
+            live.markFaultsSeen()
+        case .health, .settings, .confirmArm, .reviewCandidate, .commandPalette, .confirmPause:
+            break
+        }
+    }
+
     private func morphDrawer(_ drawer: SanctuaryDrawer) {
-        withAnimation(motion ? GuardTokens.snappy : nil) {
-            drawerDragProgress = 0
-            activeDrawer = drawer
-            switch drawer {
-            case .route, .pickNode, .savePreset: live.page = .routes
-            case .apps, .pickApps: live.page = .applications
-            case .activity:
-                live.page = .activity
-                live.markFaultsSeen()
-            case .health, .settings, .confirmArm, .reviewCandidate, .commandPalette, .confirmPause: break
+        drawerCloseTask?.cancel()
+        drawerCloseTask = nil
+        let previous = presentedDrawer
+        let isFreshOpen = (previous == nil || !drawerPresented)
+        let isDialog = isCenteredDialog(drawer)
+
+        if let prev = previous {
+            let delta = navRank(for: drawer) - navRank(for: prev)
+            drawerNavDirection = delta > 0 ? 1 : (delta < 0 ? -1 : 0)
+        } else {
+            drawerNavDirection = 0
+        }
+
+        if isFreshOpen {
+            var noAnim = Transaction()
+            noAnim.disablesAnimations = true
+            withTransaction(noAnim) {
+                drawerDragProgress = 0
+                activeDrawer = drawer
+                presentedDrawer = drawer
+                drawerPresented = false
             }
+            syncPageForDrawer(drawer)
+            guard motion else {
+                drawerPresented = true
+                return
+            }
+            Task { @MainActor in
+                await Task.yield()
+                guard presentedDrawer == drawer else { return }
+                let openAnim: Animation = isDialog
+                    ? .interpolatingSpring(mass: 1.0, stiffness: 256.0, damping: 18.5)
+                    : .spring(response: 0.36, dampingFraction: 0.86)
+                withAnimation(openAnim) {
+                    drawerPresented = true
+                }
+            }
+        } else {
+            let morphAnim: Animation? = motion
+                ? (isDialog ? .interpolatingSpring(mass: 1.0, stiffness: 256.0, damping: 18.5) : GuardTokens.snappy)
+                : nil
+            withAnimation(morphAnim) {
+                drawerDragProgress = 0
+                activeDrawer = drawer
+                presentedDrawer = drawer
+                drawerPresented = true
+            }
+            syncPageForDrawer(drawer)
         }
     }
 
@@ -995,17 +1130,45 @@ struct UnifiedGuardView: View {
     }
 
     private func closeDrawer() {
+        popupController.dismiss()
+        guard let closing = presentedDrawer ?? activeDrawer else { return }
         if activeDrawer != nil {
             GuardHaptics.tap()
             GuardSoundEngine.drawerTick()
         }
-        withAnimation(motion ? GuardTokens.tap : nil) {
+        drawerCloseTask?.cancel()
+        let wasReview = (closing == .reviewCandidate)
+        let isDialog = isCenteredDialog(closing)
+        activeDrawer = nil
+
+        guard motion else {
+            drawerPresented = false
+            presentedDrawer = nil
             drawerDragProgress = 0
-            if activeDrawer == .reviewCandidate {
-                live.showReview = false
+            if wasReview { live.showReview = false }
+            if live.page != .protection { live.page = .protection }
+            return
+        }
+
+        // Single clean exit animation — zero NSView teardown or LiveStore publish until exit finishes!
+        let closeAnim: Animation = isDialog
+            ? .timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.15)
+            : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)
+        withAnimation(closeAnim) {
+            drawerPresented = false
+        }
+        let teardownDelayNs: UInt64 = isDialog ? 175_000_000 : 260_000_000
+        drawerCloseTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: teardownDelayNs)
+            guard !Task.isCancelled, !drawerPresented else { return }
+            var noAnim = Transaction()
+            noAnim.disablesAnimations = true
+            withTransaction(noAnim) {
+                presentedDrawer = nil
+                drawerDragProgress = 0
+                if wasReview { live.showReview = false }
+                if live.page != .protection { live.page = .protection }
             }
-            activeDrawer = nil
-            live.page = .protection
         }
     }
 
@@ -1048,7 +1211,7 @@ struct UnifiedGuardView: View {
             case "SLEEP_HOLD":
                 return ("已冻结", .orange)
             case "ORDINARY_LOCKED":
-                return ("应用已锁", .orange)
+                return ("应用已锁定", .orange)
             case "CHECKING", "BROWSER_CHECKING", "WAKE_CHECKING", "WAKE_BROWSER_CHECKING":
                 return ("检查中", .orange)
             default:
@@ -1061,6 +1224,9 @@ struct UnifiedGuardView: View {
         case .confirmArm:
             return ("\(entryGeo?.iso ?? "--") → \(exitGeo?.iso ?? "--")", theme.accent)
         case .reviewCandidate:
+            if live.operation == "configuration-commit" || live.showsBusy {
+                return ("正在保存", theme.accent)
+            }
             return (live.canCommit ? "待确认" : "已失效", live.canCommit ? theme.accent : .orange)
         case .commandPalette:
             return ("⌘K", .secondary)
@@ -1099,14 +1265,73 @@ struct UnifiedGuardView: View {
         }
     }
 
+    @ViewBuilder
     private func drawerView(for drawer: SanctuaryDrawer) -> some View {
         let badge = drawerBadge(for: drawer)
-        let isSubView = drawerBackAction(for: drawer) != nil
-        return FamilyDrawerOverlay(
+        // Lightweight confirmations & quick-save float as centered pure-neutral `GlassDialog` modals!
+        if isCenteredDialog(drawer) {
+            LiquidGlassDialogOverlay(
+                title: drawerTitle(for: drawer),
+                badgeText: badge.text,
+                badgeTint: badge.tint,
+                isPresented: drawerPresented,
+                onBack: drawerBackAction(for: drawer),
+                escapeOnClose: drawer == .savePreset,
+                onClose: closeDrawer
+            ) {
+                switch drawer {
+                case .confirmArm:
+                    PreFlightConfirmDrawerBody(
+                        live: live,
+                        entry: entryGeo,
+                        exit: exitGeo,
+                        frontName: GuardGeoEngine.stripLeadingFlagEmoji(frontDisplayName),
+                        landingName: GuardGeoEngine.stripLeadingFlagEmoji(landingDisplayName),
+                        onCancel: closeDrawer,
+                        onConfirm: {
+                            GuardHaptics.confirm()
+                            closeDrawer()
+                            live.perform("arm")
+                        }
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                case .confirmPause:
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(live.phase == "ORDINARY_LOCKED"
+                             ? "解除受保护应用的启动锁定并回到待命状态，之后应用将沿用当前\(live.activeProxyName)分流。"
+                             : "暂停后受保护应用恢复沿用原\(live.activeProxyName)分流，不再锁定固定出口。")
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.86))
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Button("取消", action: closeDrawer)
+                                .buttonStyle(GlassSecondaryButtonStyle(fullWidth: true))
+                                .keyboardShortcut(.cancelAction)
+                            Button("暂停保护") {
+                                closeDrawer()
+                                live.perform("pause")
+                            }
+                            .buttonStyle(GlassSecondaryButtonStyle(fullWidth: true, caution: true))
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(!live.canPause)
+                        }
+                    }
+                    .padding(16)
+                    .fixedSize(horizontal: false, vertical: true)
+                case .savePreset:
+                    SavePresetDrawerBody(live: live, onDone: { morphDrawer(.route) })
+                        .fixedSize(horizontal: false, vertical: true)
+                default:
+                    EmptyView()
+                }
+            }
+        } else {
+        FamilyDrawerOverlay(
             title: drawerTitle(for: drawer),
             badgeText: badge.text,
             badgeTint: badge.tint,
             drawerHeight: drawerHeight(for: drawer),
+            isPresented: drawerPresented,
             onBack: drawerBackAction(for: drawer),
             trailingActionTitle: drawer == .health && isGuarded ? (live.operation == "recheck" ? "复检中…" : "立即复检") : nil,
             trailingActionDisabled: live.showsBusy,
@@ -1119,6 +1344,12 @@ struct UnifiedGuardView: View {
             dragProgress: $drawerDragProgress,
             onClose: closeDrawer
         ) {
+            let subTransition: AnyTransition = {
+                if !motion || drawerNavDirection == 0 { return .opacity }
+                return drawerNavDirection > 0
+                    ? .asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .leading).combined(with: .opacity))
+                    : .asymmetric(insertion: .move(edge: .leading).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity))
+            }()
             ZStack {
                 switch drawer {
                 case .route:
@@ -1127,25 +1358,27 @@ struct UnifiedGuardView: View {
                         onPickNode: { role in morphDrawer(.pickNode(role)) },
                         onSavePreset: { morphDrawer(.savePreset) }
                     )
-                    .transition(.asymmetric(insertion: .move(edge: .leading).combined(with: .opacity), removal: .move(edge: .leading).combined(with: .opacity)))
+                    .transition(subTransition)
                 case .pickNode(let role):
                     NodeChooser(live: live, role: role, onDone: { morphDrawer(.route) })
-                        .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity)))
+                        .transition(subTransition)
                 case .savePreset:
                     SavePresetDrawerBody(live: live, onDone: { morphDrawer(.route) })
-                        .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity)))
+                        .transition(subTransition)
                 case .apps:
                     ApplicationsView(live: live, onAddApps: { morphDrawer(.pickApps) })
-                        .transition(.asymmetric(insertion: .move(edge: .leading).combined(with: .opacity), removal: .move(edge: .leading).combined(with: .opacity)))
+                        .transition(subTransition)
                 case .pickApps:
                     ApplicationChooser(live: live, onDone: { morphDrawer(.apps) })
-                        .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .trailing).combined(with: .opacity)))
+                        .transition(subTransition)
                 case .health:
                     ScrollView(.vertical, showsIndicators: false) {
                         ChecksPanel(live: live, embeddedInSheet: true)
-                            .padding(14)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 14)
+                            .padding(.bottom, 26)
                     }
-                    .scrollVerticalFade(top: 8, bottom: 16)
+                    .scrollVerticalFade(top: 8, bottom: 28)
                     .transition(.opacity)
                 case .activity:
                     ActivityView(live: live)
@@ -1159,7 +1392,7 @@ struct UnifiedGuardView: View {
                             tourGlobeDragged = false
                             tourFaultPreview = false
                             Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: motion ? 220_000_000 : 10_000_000)
+                                try? await Task.sleep(nanoseconds: motion ? 290_000_000 : 10_000_000)
                                 withAnimation(motion ? GuardTokens.smooth : nil) { tourStep = .routeGlobe }
                             }
                         }
@@ -1221,7 +1454,8 @@ struct UnifiedGuardView: View {
                     .transition(.opacity)
                 }
             }
-            .animation(motion ? GuardTokens.snappy : nil, value: isSubView)
+            .animation(motion ? GuardTokens.snappy : nil, value: presentedDrawer)
+        }
         }
     }
 }
@@ -1727,9 +1961,11 @@ struct RoutesView: View {
                         }
                     }
                 }
-                .padding(14)
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 26)
             }
-            .scrollVerticalFade(top: 8, bottom: 18)
+            .scrollVerticalFade(top: 8, bottom: 28)
 
             ConfigurationBar(live: live)
         }
@@ -1766,7 +2002,7 @@ struct RoutesView: View {
             ? (live.draft.frontID == preset.frontID && live.draft.landingID == preset.landingID)
             : isCurrent
         let confirmingDelete = confirmDeletePresetID == preset.id
-        SpotlightCell(tint: theme.accent, active: isCurrent) {
+        SpotlightCell(tint: .white, active: isCurrent) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
@@ -1774,20 +2010,44 @@ struct RoutesView: View {
                             .font(.callout.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.94))
                             .lineLimit(1)
-                        if isCurrent {
-                            StatusPill(text: "当前", tint: theme.accent)
+                    if isCurrent {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(theme.accent)
+                                .frame(width: 5, height: 5)
+                                .shadow(color: theme.accent.opacity(0.7), radius: 2.5)
+                            Text("当前")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.92))
                         }
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 2.5)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7))
                     }
-                    HStack(spacing: 5) {
-                        Text(preset.chain.joined(separator: " → "))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.76))
-                            .lineLimit(1)
+                    }
+                    let chainText = preset.chain.joined(separator: " → ")
+                    let normName = preset.name.replacingOccurrences(of: " ", with: "").lowercased()
+                    let normChain = chainText.replacingOccurrences(of: " ", with: "").lowercased()
+                    let redundantChain = normChain.isEmpty || normName.contains(normChain) || normChain.contains(normName)
+                    HStack(spacing: 6) {
+                        if !redundantChain {
+                            Text(chainText)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.72))
+                                .lineLimit(1)
+                        }
                         CountryCodeTag(geo: exitG, tint: theme.accent)
                         Text(preset.expectedIP)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        if redundantChain && !preset.apps.isEmpty {
+                            Text("· \(preset.apps.count) 项应用")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
                 }
                 Spacer(minLength: 6)
@@ -1838,14 +2098,14 @@ struct RoutesView: View {
         let geo = !live.initializedDraft || id == savedID ? (role == .front ? live.frontGeo : live.exitGeo) : nil
 
         let guarded = live.phase == "GUARDED"
-        let chamberBody = SpotlightCell(tint: role == .landing ? theme.accent : .primary, active: role == .landing && guarded) {
+        let chamberBody = SpotlightCell(tint: .white, active: false) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         StatusPill(
                             text: role == .front ? "前置" : "落地",
                             symbol: role == .front ? "bolt.horizontal.fill" : "globe",
-                            tint: role == .landing ? theme.accent : .secondary
+                            tint: .secondary
                         )
                         if let node { StatusPill(text: GuardGeoEngine.shortProtocolLabel(node.kind) ?? node.kind.uppercased(), tint: .secondary) }
                     }
@@ -1872,23 +2132,23 @@ struct RoutesView: View {
                     }
                     Text(editable ? "更换" : "已锁定")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(editable ? Color.primary.opacity(0.88) : (guarded ? theme.accent.opacity(0.92) : Color.white.opacity(0.68)))
+                        .foregroundStyle(editable ? Color.white.opacity(0.90) : Color.white.opacity(0.74))
                     if editable {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(.tertiary)
                     }
                 }
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 10.5)
                 .padding(.vertical, 5)
                 .background(
-                    editable ? Color.primary.opacity(0.065) : (guarded ? theme.accent.opacity(0.11) : Color.white.opacity(0.05)),
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    Color.white.opacity(editable ? 0.08 : 0.06),
+                    in: Capsule()
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(
-                        editable ? Color.primary.opacity(0.12) : (guarded ? theme.accent.opacity(0.30) : Color.white.opacity(0.10)),
-                        lineWidth: 0.7
+                    Capsule().strokeBorder(
+                        Color.white.opacity(editable ? 0.22 : 0.14),
+                        lineWidth: 0.75
                     )
                 )
             }
@@ -1934,7 +2194,7 @@ struct SavePresetDrawerBody: View {
 
         VStack(alignment: .leading, spacing: 12) {
             // Live miniature saved-preset card preview
-            GuardCard(padding: 11, accent: theme.accent) {
+            GuardCard(padding: 11, cornerRadius: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: "star.fill")
                         .font(.caption)
@@ -1957,51 +2217,92 @@ struct SavePresetDrawerBody: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 7) {
-                TextField("输入方案名称", text: $presetName)
-                    .textFieldStyle(.plain)
-                    .tint(theme.accent)
-                    .font(.callout)
-                    .focused($nameFocused)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.white.opacity(nameFocused ? 0.08 : 0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(nameFocused ? theme.accent.opacity(0.58) : Color.white.opacity(0.11), lineWidth: nameFocused ? 1.0 : 0.75)
-                    )
-                    .shadow(color: nameFocused ? theme.accent.opacity(0.15) : .clear, radius: 7)
-                    .animation(motion ? GuardTokens.tap : nil, value: nameFocused)
-                    .onSubmit { saveIfValid() }
+            VStack(alignment: .leading, spacing: 8) {
+                // 1:1 `GlassInput` with Metal budding `(×)` clear droplet & luminous focus ring!
+                let hasName = !presetName.isEmpty
+                HStack(spacing: 0) {
+                    TextField("输入方案名称", text: $presetName)
+                        .textFieldStyle(.plain)
+                        .tint(theme.accent)
+                        .font(.callout)
+                        .focused($nameFocused)
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .onSubmit { saveIfValid() }
 
-                // Quick 1-tap semantic naming chips
+                    if hasName {
+                        Spacer(minLength: LiquidGlassSearchBackdrop.dropletGap)
+                            .frame(width: LiquidGlassSearchBackdrop.dropletGap)
+                        Button {
+                            GuardHaptics.tap()
+                            GuardSoundEngine.tick()
+                            withAnimation(motion ? GuardTokens.snappy : nil) { presetName = "" }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.86))
+                                .frame(width: 34, height: 34)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空方案名称")
+                        .transition(.scale(scale: 0.55).combined(with: .opacity))
+                    }
+                }
+                .animation(motion ? .spring(response: 0.34, dampingFraction: 0.70) : nil, value: hasName)
+                .background {
+                    if LiquidGlassMetalCore.shared.isAvailable {
+                        LiquidGlassSearchBackdrop(
+                            hasText: hasName,
+                            isFocused: nameFocused,
+                            accent: theme.accent,
+                            surface: theme.cardInner,
+                            reducedMotion: !motion
+                        )
+                        .padding(.horizontal, -LiquidGlassSearchBackdrop.padX)
+                        .padding(.vertical, -LiquidGlassSearchBackdrop.padY)
+                        .allowsHitTesting(false)
+                    } else {
+                        Capsule()
+                            .fill(Color.white.opacity(nameFocused ? 0.10 : 0.06))
+                            .overlay(LiquidFresnelRim(shape: Capsule(), tint: .white, intensity: nameFocused ? 1.05 : 0.62, chromatic: false, lineWidth: 0.85))
+                    }
+                }
+                .frame(height: 34)
+
+                // Quick 1-tap semantic naming chips with unified LiquidJellyButtonStyle!
                 HStack(spacing: 6) {
                     ForEach(quickTags, id: \.self) { tag in
+                        let selected = presetName == tag
                         Button {
-                            presetName = tag
+                            GuardHaptics.tap()
+                            GuardSoundEngine.tick()
+                            withAnimation(motion ? GuardTokens.tap : nil) { presetName = tag }
                         } label: {
                             Text(tag)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(presetName == tag ? theme.accent : .secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
+                                .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? .white.opacity(0.96) : .secondary)
+                                .padding(.horizontal, 9.5)
+                                .padding(.vertical, 4.5)
                                 .background(
-                                    presetName == tag ? theme.accent.opacity(0.14) : Color.white.opacity(0.05),
+                                    Color.white.opacity(selected ? 0.16 : 0.06),
                                     in: Capsule()
                                 )
                                 .overlay(
-                                    Capsule().strokeBorder(
-                                        presetName == tag ? theme.accent.opacity(0.45) : Color.white.opacity(0.08),
-                                        lineWidth: 0.7
+                                    LiquidFresnelRim(
+                                        shape: Capsule(),
+                                        tint: .white,
+                                        intensity: selected ? 0.95 : 0.42,
+                                        chromatic: false,
+                                        lineWidth: 0.75
                                     )
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, glowIntensity: 0.16, wobbleScale: 0.86))
                     }
                 }
             }
-
-            Spacer(minLength: 4)
 
             HStack {
                 Text("含 \(live.selectedApplications.count) 项受保护目标")
@@ -2233,19 +2534,19 @@ struct NodeChooser: View {
                 Text(title)
                     .font(.system(size: 10.5, weight: active ? .semibold : .medium))
             }
-            .foregroundStyle(active ? theme.accent : .secondary)
-            .padding(.horizontal, 8.5)
+            .foregroundStyle(active ? .white.opacity(0.96) : .secondary)
+            .padding(.horizontal, 9.5)
             .padding(.vertical, 4.5)
             .background {
                 if active {
                     Capsule()
-                        .fill(theme.accent.opacity(0.15))
-                        .overlay(Capsule().strokeBorder(theme.accent.opacity(0.48), lineWidth: 0.8))
+                        .fill(Color.white.opacity(0.16))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.38), lineWidth: 0.8))
                         .matchedGeometryEffect(id: "country-filter-pill", in: countryChipNS)
                 } else {
                     Capsule()
-                        .fill(Color.primary.opacity(0.05))
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.7))
+                        .fill(Color.white.opacity(0.055))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7))
                 }
             }
         }
@@ -2308,6 +2609,7 @@ private struct NodeChooserRowButton: View {
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
     @GuardViewState private var isHovered = false
+    @GuardViewState private var isPressed = false
 
     private var selectable: Bool { supported && !isOther }
 
@@ -2315,7 +2617,7 @@ private struct NodeChooserRowButton: View {
         Button(action: onSelect) {
             HStack(spacing: 9) {
                 if selectable {
-                    TealCheckCircle(checked: isSelected, disabled: false)
+                    TealCheckCircle(checked: isSelected, disabled: false, isPressed: isPressed, isHovered: isHovered, isCircle: true)
                 } else if isOther {
                     Image(systemName: "arrow.left.arrow.right.circle")
                         .font(.caption)
@@ -2349,19 +2651,15 @@ private struct NodeChooserRowButton: View {
                     minWidth: 38
                 )
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
             .background(
-                isSelected ? theme.accent.opacity(0.11) : (isHovered && selectable ? Color.primary.opacity(0.06) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                isSelected ? Color.white.opacity(0.075) : (isHovered && selectable ? Color.white.opacity(0.048) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(isSelected ? theme.accent.opacity(0.32) : Color.clear, lineWidth: 0.8)
-            )
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressTrackingButtonStyle(isPressed: $isPressed))
         .disabled(!selectable)
         .simultaneousGesture(TapGesture(count: 2).onEnded { onDoubleClick() })
         .onHover { inside in
@@ -2572,6 +2870,7 @@ struct ActivityView: View {
     @GuardViewState private var tab = 0
     @GuardViewState private var exporting = false
     @GuardViewState private var highlightedEventID: String? = nil
+    @GuardViewState private var expandedFaultIndices: Set<Int> = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2693,9 +2992,9 @@ struct ActivityView: View {
     @ViewBuilder
     private var faultHistoryTab: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 9) {
+            VStack(spacing: 0) {
                 if live.persistentFaults.isEmpty {
-                    GuardCard(padding: 20, accent: theme.accent) {
+                    GuardCard(padding: 20) {
                         VStack(spacing: 10) {
                             MorphingShieldGlyph(guarded: true, emergency: false, size: 28)
                             Text("暂无历史故障")
@@ -2707,15 +3006,35 @@ struct ActivityView: View {
                     }
                     .padding(.top, 10)
                 } else {
-                    ForEach(Array(live.persistentFaults.enumerated()), id: \.offset) { _, fault in
-                        FaultPanel(fault: fault, urgent: false, customTitle: faultSummaryTitle(fault))
+                    let count = live.persistentFaults.count
+                    ForEach(Array(live.persistentFaults.enumerated()), id: \.offset) { idx, fault in
+                        let isOpen = expandedFaultIndices.contains(idx)
+                        let prevOpen = idx > 0 && expandedFaultIndices.contains(idx - 1)
+                        let nextOpen = idx + 1 < count && expandedFaultIndices.contains(idx + 1)
+                        FaultPanel(
+                            fault: fault,
+                            urgent: false,
+                            customTitle: faultSummaryTitle(fault),
+                            externalExpanded: Binding(
+                                get: { expandedFaultIndices.contains(idx) },
+                                set: { open in
+                                    if open { expandedFaultIndices.insert(idx) }
+                                    else { expandedFaultIndices.remove(idx) }
+                                }
+                            ),
+                            roundTop: idx == 0 || isOpen || prevOpen,
+                            roundBottom: idx == count - 1 || isOpen || nextOpen,
+                            showBottomHairline: idx < count - 1 && !isOpen && !nextOpen,
+                            partTopGap: (isOpen && idx > 0) ? 10 : 0,
+                            partBottomGap: (isOpen && idx < count - 1) ? 10 : 0
+                        )
                     }
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 16)
+            .padding(.bottom, 26)
         }
-        .scrollTopFade(8)
+        .scrollVerticalFade(top: 8, bottom: 28)
         .task(id: tab) { if tab == 1 { await live.loadFaultHistory() } }
     }
 
@@ -2825,6 +3144,7 @@ struct UnifiedSettingsBody: View {
     @GuardViewState private var launchAtLogin = LoginItemManager.isEnabled()
     @GuardViewState private var loginItemError = ""
     @GuardViewState private var pendingTool: MaintenanceTool? = nil
+    @GuardViewState private var tabSlideRight = true
 
     private var idleOptions: [(value: Int, title: String)] {
         [(value: 0, title: "关"), (value: 10, title: "10m"), (value: 15, title: "15m"), (value: 20, title: "20m"), (value: 30, title: "30m"), (value: 60, title: "60m")]
@@ -2852,9 +3172,16 @@ struct UnifiedSettingsBody: View {
             .padding(.bottom, 8)
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 11) {
+                let tabTransition: AnyTransition = motion
+                    ? .asymmetric(
+                        insertion: .offset(x: tabSlideRight ? 18 : -18).combined(with: .opacity),
+                        removal: .offset(x: tabSlideRight ? -14 : 14).combined(with: .opacity)
+                    )
+                    : .opacity
+                ZStack(alignment: .top) {
                     if selectedTab == 0 {
-                        GuardCard(padding: 13) {
+                        VStack(alignment: .leading, spacing: 11) {
+                            GuardCard(padding: 13) {
                             VStack(alignment: .leading, spacing: 11) {
                                 VStack(alignment: .leading, spacing: 7) {
                                     Text("界面主题").font(.callout)
@@ -2876,19 +3203,29 @@ struct UnifiedSettingsBody: View {
                                 HStack {
                                     Text("本机位置").font(.callout)
                                     Spacer()
-                                    Menu {
-                                        Picker("本机位置", selection: $homeLocation) {
-                                            Text("按系统时区").tag("auto")
-                                            Divider()
-                                            ForEach(GuardGeoEngine.homeCities) { Text($0.name).tag($0.id) }
+                                    LiquidGlassSelectTrigger(
+                                        id: "settings.homeLocation",
+                                        title: homeLocationTitle,
+                                        menuWidth: 192,
+                                        maxHeight: 268,
+                                        itemsProvider: {
+                                            var items = [
+                                                LiquidPopupItem(id: "auto", title: "按系统时区", isSelected: homeLocation == "auto")
+                                            ]
+                                            for (idx, city) in GuardGeoEngine.homeCities.enumerated() {
+                                                items.append(LiquidPopupItem(
+                                                    id: city.id,
+                                                    title: city.name,
+                                                    isSelected: homeLocation == city.id,
+                                                    isDividerBefore: idx == 0
+                                                ))
+                                            }
+                                            return items
+                                        },
+                                        onSelect: { chosen in
+                                            homeLocation = chosen
                                         }
-                                        .pickerStyle(.inline)
-                                    } label: {
-                                        Text(homeLocationTitle).font(.caption.weight(.medium))
-                                    }
-                                    .menuStyle(.button)
-                                    .buttonStyle(GlassSecondaryButtonStyle(compact: true))
-                                    .fixedSize()
+                                    )
                                 }
                                 .help("只用于地图上航线的起点，不会离开本机")
                                 HairlineDivider()
@@ -3012,11 +3349,17 @@ struct UnifiedSettingsBody: View {
                                             .buttonStyle(GlassSecondaryButtonStyle(compact: true, destructive: tool == .uninstall, caution: tool != .uninstall))
                                         }
                                     }
-                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                                    .clipped()
+                                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                                 }
                             }
+                            .animation(motion ? .interpolatingSpring(mass: 1.0, stiffness: 520.0, damping: 36.0) : nil, value: pendingTool != nil)
                         }
+                        }
+                        .id("settings-tab-0")
+                        .transition(tabTransition)
                     } else if selectedTab == 1 {
+                        VStack(alignment: .leading, spacing: 11) {
                         GuardCard(padding: 13) {
                             VStack(alignment: .leading, spacing: 12) {
                                 VStack(alignment: .leading, spacing: 5) {
@@ -3038,20 +3381,25 @@ struct UnifiedSettingsBody: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 HairlineDivider()
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text("闲置自动退出").font(.callout)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 6) {
+                                        Text("闲置自动退出")
+                                            .font(.callout)
                                         Spacer()
-                                        FluidChoicePill(
-                                            selection: Binding(
-                                                get: { live.snapshot?.idleExitMinutes ?? 0 },
-                                                set: { live.setIdleExit(minutes: $0) }
-                                            ),
-                                            options: idleOptions
-                                        )
-                                        .disabled(!live.connected || live.showsBusy)
-                                        .opacity(live.connected ? 1 : 0.55)
+                                        Text("不计睡眠时长")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tertiary)
                                     }
+                                    FluidChoicePill(
+                                        selection: Binding(
+                                            get: { live.snapshot?.idleExitMinutes ?? 0 },
+                                            set: { live.setIdleExit(minutes: $0) }
+                                        ),
+                                        options: idleOptions
+                                    )
+                                    .disabled(!live.connected || live.showsBusy)
+                                    .opacity(live.connected ? 1 : 0.55)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
                                     if (live.snapshot?.idleExitMinutes ?? 0) > 0 && !InputActivityMonitor.authorized {
                                         HStack(spacing: 8) {
                                             Text("未授权输入监控：请在系统设置中勾选「线路保护」，授权后请重启线路保护生效")
@@ -3092,17 +3440,25 @@ struct UnifiedSettingsBody: View {
                             }
                         }
                         ProxyClientSelectorCard(live: live)
+                        }
+                        .id("settings-tab-1")
+                        .transition(tabTransition)
                     } else {
                         PassportAboutView(live: live)
+                            .id("settings-tab-2")
+                            .transition(tabTransition)
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 2)
-                .padding(.bottom, 16)
+                .padding(.bottom, 26)
             }
-            .scrollVerticalFade(top: 8, bottom: 20)
+            .scrollVerticalFade(top: 8, bottom: 26)
         }
-        .animation(motion ? GuardTokens.snappy : nil, value: selectedTab)
+        .onChange(of: selectedTab) { prev, next in
+            tabSlideRight = next >= prev
+        }
+        .animation(motion ? .spring(response: 0.30, dampingFraction: 0.84) : nil, value: selectedTab)
     }
 
     private func row(_ title: String, _ value: String) -> some View {
@@ -3158,73 +3514,91 @@ private struct ProxyClientSelectorCard: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
-                    Menu {
-                        if detectedClients.isEmpty {
-                            Text(live.loadingProxyClients ? "正在扫描本机 Mihomo 代理…" : "未扫描到已安装的 Mihomo 代理")
-                        } else {
-                            ForEach(detectedClients) { client in
-                                Button {
-                                    guard !client.active, client.ready, canSwitch else { return }
-                                    showCustom = false
-                                    GuardHaptics.confirm()
-                                    live.selectProxyClient(id: client.id)
-                                    Task {
-                                        try? await Task.sleep(nanoseconds: 400_000_000)
-                                        await live.loadProxyClients()
-                                        live.loadCatalog()
-                                    }
-                                } label: {
-                                    HStack {
-                                        Text("\(client.name) · \(client.reason)")
-                                        if client.active {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
+                    LiquidGlassSelectTrigger(
+                        id: "settings.proxyClient",
+                        title: currentTitle,
+                        dotColor: detectedClients.first(where: \.active)?.ready == true || !(live.snapshot?.proxyClient?.tun.isEmpty ?? true)
+                            ? theme.accent : Color.secondary.opacity(0.45),
+                        disabled: !live.connected,
+                        menuWidth: 238,
+                        maxHeight: 260,
+                        itemsProvider: {
+                            var items: [LiquidPopupItem] = []
+                            if detectedClients.isEmpty {
+                                items.append(LiquidPopupItem(
+                                    id: "__empty",
+                                    title: live.loadingProxyClients ? "正在扫描本机 Mihomo 代理…" : "未扫描到已安装的 Mihomo 代理",
+                                    isDisabled: true
+                                ))
+                            } else {
+                                for client in detectedClients {
+                                    items.append(LiquidPopupItem(
+                                        id: "client:\(client.id)",
+                                        title: client.name,
+                                        subtitle: client.reason,
+                                        isSelected: client.active,
+                                        isDisabled: !client.active && (!client.ready || !canSwitch),
+                                        badgeColor: client.ready ? theme.accent : Color.orange
+                                    ))
                                 }
-                                .disabled(!client.active && (!client.ready || !canSwitch))
+                            }
+                            items.append(LiquidPopupItem(
+                                id: "__custom",
+                                title: "自定义 Mihomo 控制端…",
+                                isDividerBefore: true,
+                                isDisabled: !canSwitch
+                            ))
+                            items.append(LiquidPopupItem(
+                                id: "__rescan",
+                                title: live.loadingProxyClients ? "扫描中…" : "重新扫描本机代理",
+                                isDisabled: !live.connected || live.loadingProxyClients
+                            ))
+                            return items
+                        },
+                        onSelect: { chosen in
+                            if chosen == "__custom" {
+                                showCustom = true
+                                if customController.isEmpty, let cur = live.snapshot?.proxyClient {
+                                    customController = cur.controller
+                                    customConfig = cur.originalConfig
+                                }
+                            } else if chosen == "__rescan" {
+                                Task { await live.loadProxyClients() }
+                            } else if chosen.hasPrefix("client:") {
+                                let cid = String(chosen.dropFirst("client:".count))
+                                guard let client = detectedClients.first(where: { $0.id == cid }),
+                                      !client.active, client.ready, canSwitch else { return }
+                                showCustom = false
+                                GuardHaptics.confirm()
+                                live.selectProxyClient(id: client.id)
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 400_000_000)
+                                    await live.loadProxyClients()
+                                    live.loadCatalog()
+                                }
                             }
                         }
-                        Divider()
-                        Button("自定义 Mihomo 控制端…") {
-                            showCustom = true
-                            if customController.isEmpty, let cur = live.snapshot?.proxyClient {
-                                customController = cur.controller
-                                customConfig = cur.originalConfig
-                            }
-                        }
-                        .disabled(!canSwitch)
-                        Button(live.loadingProxyClients ? "扫描中…" : "重新扫描本机代理") {
-                            Task { await live.loadProxyClients() }
-                        }
-                        .disabled(!live.connected || live.loadingProxyClients)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(detectedClients.first(where: \.active)?.ready == true || !(live.snapshot?.proxyClient?.tun.isEmpty ?? true)
-                                      ? theme.accent : Color.secondary.opacity(0.45))
-                                .frame(width: 6, height: 6)
-                            Text(currentTitle)
-                                .font(.caption.weight(.medium))
-                        }
-                    }
-                    .menuStyle(.button)
-                    .buttonStyle(GlassSecondaryButtonStyle(compact: true))
-                    .fixedSize()
-                    .disabled(!live.connected)
+                    )
                 }
 
                 if showCustom {
                     HairlineDivider()
-                    VStack(alignment: .leading, spacing: 7) {
-                        TextField("控制接口（Unix Socket 路径或 127.0.0.1:9090）", text: $customController)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                        TextField("Mihomo 配置文件绝对路径（.yaml）", text: $customConfig)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                        SecureField("控制接口 Secret（Unix Socket 可留空）", text: $customSecret)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
+                    VStack(alignment: .leading, spacing: 8) {
+                        liquidProxyField(placeholder: "控制接口（Unix Socket 路径或 127.0.0.1:9090）") {
+                            TextField("控制接口（Unix Socket 路径或 127.0.0.1:9090）", text: $customController)
+                                .textFieldStyle(.plain)
+                                .font(.caption.monospaced())
+                        }
+                        liquidProxyField(placeholder: "Mihomo 配置文件绝对路径（.yaml）") {
+                            TextField("Mihomo 配置文件绝对路径（.yaml）", text: $customConfig)
+                                .textFieldStyle(.plain)
+                                .font(.caption.monospaced())
+                        }
+                        liquidProxyField(placeholder: "控制接口 Secret（Unix Socket 可留空）") {
+                            SecureField("控制接口 Secret（Unix Socket 可留空）", text: $customSecret)
+                                .textFieldStyle(.plain)
+                                .font(.caption.monospaced())
+                        }
                         HStack(spacing: 8) {
                             Spacer()
                             Button("取消") { showCustom = false }
@@ -3246,18 +3620,37 @@ private struct ProxyClientSelectorCard: View {
                                     }
                                 }
                             }
-                            .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                            .buttonStyle(JewelProminentButtonStyle(compact: true))
                             .disabled(!canSwitch || customController.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || customConfig.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
+                        .padding(.top, 2)
                     }
+                    .clipped()
+                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                 }
             }
+            .animation(.interpolatingSpring(mass: 1.0, stiffness: 520.0, damping: 36.0), value: showCustom)
         }
         .task {
             if live.connected && live.proxyClients.isEmpty {
                 await live.loadProxyClients()
             }
         }
+    }
+
+    @ViewBuilder
+    private func liquidProxyField<F: View>(placeholder: String, @ViewBuilder field: () -> F) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        field()
+            .tint(theme.accent)
+            .foregroundStyle(.white.opacity(0.92))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7.5)
+            .background(Color.white.opacity(0.06), in: shape)
+            .overlay(
+                LiquidFresnelRim(shape: shape, tint: .white, intensity: 0.58, chromatic: false, lineWidth: 0.78)
+            )
+            .accessibilityLabel(placeholder)
     }
 }
 
@@ -3291,6 +3684,12 @@ struct CheckRow: View {
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
 
+    private static let checkTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
     var body: some View {
         let statusCol = checkColor(state, accent: theme.accent)
         VStack(alignment: .leading, spacing: 6) {
@@ -3312,7 +3711,9 @@ struct CheckRow: View {
                     Text(check.title).font(.caption).foregroundStyle(.primary)
                     Spacer(minLength: 6)
                     if let at = check.checkedAt {
-                        Text(Date(timeIntervalSince1970: at), style: .time).font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
+                        Text(Self.checkTimeFormatter.string(from: Date(timeIntervalSince1970: at)))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
                     }
                     Text(checkLabel(state)).font(.caption2.weight(.medium)).foregroundStyle(statusCol).frame(minWidth: 38, alignment: .trailing)
                     Image(systemName: "chevron.right")
@@ -3323,7 +3724,7 @@ struct CheckRow: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(hovered ? Color.primary.opacity(0.05) : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(hovered ? Color.white.opacity(0.06) : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -3370,8 +3771,8 @@ struct CheckRow: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 0.6))
+                        .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.65))
                     }
                 }
                 .padding(.leading, 28)
@@ -3395,7 +3796,7 @@ struct RecoveryPanel: View {
         let isLocked = live.phase == "ORDINARY_LOCKED"
         let panelAccent: Color = isSleep ? frostBlue : (isLocked ? .orange : theme.danger)
 
-        GuardCard(padding: 9, accent: panelAccent) {
+        GuardCard(padding: 10, accent: panelAccent, cornerRadius: 12) {
             VStack(alignment: .leading, spacing: 5.5) {
                 HStack(spacing: 6) {
                     Label(
@@ -3406,10 +3807,11 @@ struct RecoveryPanel: View {
                     .foregroundStyle(panelAccent)
                     Spacer()
                     if live.phase == "COOLDOWN", let rem = live.snapshot?.cooldownRemaining {
-                        Text(rem <= 0 ? "等待确认" : String(format: "%02d:%02d", rem / 60, rem % 60))
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(theme.danger)
-                            .rollingNumber(rem, motion: motion)
+                        LiquidRollingNumber(
+                            text: rem <= 0 ? "等待确认" : String(format: "%02d:%02d", rem / 60, rem % 60),
+                            font: .system(size: 10.5, weight: .bold, design: .monospaced),
+                            color: theme.danger
+                        )
                     }
                 }
                 if !isSleep, let reason = live.activeFaultSummary, !(isLocked && reason.contains("启动仍锁定")) {
@@ -3488,8 +3890,8 @@ struct RecoveryPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 6.5)
         .padding(.vertical, 6)
-        .background(tint.opacity(done || active ? 0.11 : 0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(tint.opacity(done || active ? 0.34 : 0.10), lineWidth: 0.7))
+        .background(Color.white.opacity(done || active ? 0.07 : 0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.white.opacity(done || active ? 0.16 : 0.08), lineWidth: 0.7))
     }
 
     func step(_ title: String, _ value: String, _ done: Bool) -> some View {
@@ -3575,7 +3977,13 @@ struct FaultPanel: View {
     let fault: FaultSnapshot
     var urgent: Bool
     var customTitle: String? = nil
-    @GuardViewState private var expanded = false
+    var externalExpanded: Binding<Bool>? = nil
+    var roundTop: Bool = true
+    var roundBottom: Bool = true
+    var showBottomHairline: Bool = false
+    var partTopGap: CGFloat = 0
+    var partBottomGap: CGFloat = 0
+    @GuardViewState private var localExpanded = false
     @GuardViewState private var copiedFault = false
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
@@ -3584,87 +3992,92 @@ struct FaultPanel: View {
         failed.contains { $0.id == "exit" && $0.evidence.contains { $0.value.contains("探测超时") } }
     }
 
-    var body: some View {
-        GuardCard(padding: 13, accent: urgent ? .orange : nil) {
-            VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    withAnimation(motion ? GuardTokens.snappy : nil) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(Color.orange)
-                            .frame(width: 3, height: 14)
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                        Text(customTitle ?? "最近故障")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(customTitle != nil ? Color.primary : Color.orange)
-                            .lineLimit(1)
-                        Spacer(minLength: 6)
-                        Text(Date(timeIntervalSince1970: fault.at), format: .dateTime.month().day().hour().minute())
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+    private static let faultDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M月d日 HH:mm"
+        return f
+    }()
 
-                if expanded {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HairlineDivider()
-                        if !(fault.reason == "出口 IP 改变或探测超时" && failed.contains { $0.id == "exit" }),
-                           !failed.contains(where: { readableReason($0.detail) == readableReason(fault.reason) }) {
-                            Text(readableReason(fault.reason)).font(.caption).textSelection(.enabled)
-                        }
-                        ForEach(failed) { check in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(check.title).font(.caption.weight(.semibold))
-                                Text(readableReason(check.detail)).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
-                                ForEach(Array(check.evidence.enumerated()), id: \.offset) { _, row in
-                                    Text(row.label + "：" + row.value)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                            .padding(8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-                        if exitTimeout { IncidentWiFiView(at: fault.at).id(fault.at) }
-                        if fault.failedChecks.isEmpty { Text("未取得可定位到单项的失败证据").font(.caption2).foregroundStyle(.secondary) }
-                        HStack {
-                            Spacer()
-                            Button {
-                                let lines = [customTitle ?? "故障记录", readableReason(fault.reason)] + failed.map { "\($0.title): \(readableReason($0.detail))" }
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
-                                withAnimation(motion ? GuardTokens.snappy : nil) { copiedFault = true }
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                                    withAnimation(motion ? GuardTokens.snappy : nil) { copiedFault = false }
-                                }
-                            } label: {
-                                Label(copiedFault ? "已复制摘要" : "复制故障摘要", systemImage: copiedFault ? "checkmark" : "doc.on.doc")
-                                    .font(.caption2.weight(.medium))
-                            }
-                            .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+    private var expandedBinding: Binding<Bool> {
+        externalExpanded ?? $localExpanded
+    }
+
+    var body: some View {
+        let isExp = expandedBinding.wrappedValue
+        LiquidGlassAccordion(
+            isExpanded: expandedBinding,
+            semanticTint: urgent ? Color.orange : nil,
+            roundTop: roundTop,
+            roundBottom: roundBottom,
+            showBottomHairline: showBottomHairline,
+            partTopGap: partTopGap,
+            partBottomGap: partBottomGap
+        ) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(Color.orange)
+                    .frame(width: 7, height: 7)
+                    .shadow(color: Color.orange.opacity(0.65), radius: 3)
+                Text(customTitle ?? "最近故障")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(customTitle != nil ? Color.white.opacity(0.95) : Color.orange)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                Text(Self.faultDateFormatter.string(from: Date(timeIntervalSince1970: fault.at)))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isExp ? 90 : 0))
+            }
+        } content: {
+            VStack(alignment: .leading, spacing: 8) {
+                if !(fault.reason == "出口 IP 改变或探测超时" && failed.contains { $0.id == "exit" }),
+                   !failed.contains(where: { readableReason($0.detail) == readableReason(fault.reason) }) {
+                    Text(readableReason(fault.reason)).font(.caption).foregroundStyle(.white.opacity(0.86)).textSelection(.enabled)
+                }
+                ForEach(failed) { check in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(check.title).font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.94))
+                        Text(readableReason(check.detail)).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
+                        ForEach(Array(check.evidence.enumerated()), id: \.offset) { _, row in
+                            Text(row.label + "：" + row.value)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
                     }
+                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 10)
-                    .clipped()
-                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                    .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.65))
+                }
+                if exitTimeout { IncidentWiFiView(at: fault.at).id(fault.at) }
+                if fault.failedChecks.isEmpty { Text("未取得可定位到单项的失败证据").font(.caption2).foregroundStyle(.secondary) }
+                HStack {
+                    Spacer()
+                    Button {
+                        let lines = [customTitle ?? "故障记录", readableReason(fault.reason)] + failed.map { "\($0.title): \(readableReason($0.detail))" }
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+                        withAnimation(motion ? GuardTokens.snappy : nil) { copiedFault = true }
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_200_000_000)
+                            withAnimation(motion ? GuardTokens.snappy : nil) { copiedFault = false }
+                        }
+                    } label: {
+                        Label(copiedFault ? "已复制摘要" : "复制故障摘要", systemImage: copiedFault ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .buttonStyle(GlassSecondaryButtonStyle(compact: true))
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 2)
         }
-        .onAppear { expanded = urgent }
-        .onChange(of: fault.at) { _, _ in expanded = urgent }
+        .onAppear { if externalExpanded == nil { localExpanded = urgent } }
+        .onChange(of: fault.at) { _, _ in if externalExpanded == nil { localExpanded = urgent } }
     }
 }
 
@@ -3742,8 +4155,6 @@ struct PreFlightConfirmDrawerBody: View {
             .scaleEffect(x: 1, y: printed || !motion ? 1 : 0.04, anchor: .top)
             .opacity(printed || !motion ? 1 : 0)
             .onAppear { withAnimation(motion ? GuardTokens.smooth.delay(0.12) : nil) { printed = true } }
-
-            Spacer(minLength: 4)
 
             HStack(spacing: 10) {
                 Button("取消", action: onCancel)
@@ -3897,9 +4308,9 @@ struct CommandPaletteDrawerBody: View {
             HStack(spacing: 10) {
                 Image(systemName: cmd.symbol)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(isSelected ? theme.accent : .secondary)
-                    .frame(width: 24, height: 24)
-                    .background(Color.white.opacity(isSelected ? 0.12 : 0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .foregroundStyle(isSelected ? .white.opacity(0.96) : .secondary)
+                    .frame(width: 26, height: 26)
+                    .background(Color.white.opacity(isSelected ? 0.14 : 0.06), in: Circle())
                 VStack(alignment: .leading, spacing: 1.5) {
                     Text(cmd.title)
                         .font(.callout.weight(isSelected ? .semibold : .medium))
@@ -3910,29 +4321,28 @@ struct CommandPaletteDrawerBody: View {
                 }
                 Spacer(minLength: 6)
                 if let badge = cmd.badge {
-                    let badgeBg: Color = isSelected ? theme.accent.opacity(0.16) : Color.white.opacity(0.07)
                     Text(badge)
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(isSelected ? theme.accent : .secondary)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2.5)
-                        .background(badgeBg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .foregroundStyle(isSelected ? .white.opacity(0.92) : .secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(isSelected ? 0.16 : 0.075), in: Capsule())
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7.5)
             .background {
                 if isSelected {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(theme.accent.opacity(0.12))
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.white.opacity(0.10))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(theme.accent.opacity(0.36), lineWidth: 0.85)
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8)
                         )
                         .matchedGeometryEffect(id: "palette-focus-pill", in: paletteFocusNS)
                 }
             }
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .id(cmd.id)
         .buttonStyle(.plain)
@@ -3949,24 +4359,12 @@ struct CommandPaletteDrawerBody: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(theme.accent)
-                TextField("输入指令、主题、地图或方案名…", text: $query)
-                    .textFieldStyle(.plain)
-                    .tint(theme.accent)
-                    .font(.callout)
-                    .focused($searchFocused)
-                    .onSubmit { runSelected() }
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.tertiary)
-                    }.buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8.5)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.accent.opacity(0.28), lineWidth: 0.8))
+            FocusedSearchField(
+                placeholder: "输入指令、主题、地图或方案名…",
+                text: $query,
+                isFocused: $searchFocused
+            )
+            .onSubmit { runSelected() }
             .padding(.horizontal, 14)
             .padding(.top, 11)
             .padding(.bottom, 8)
@@ -3975,7 +4373,18 @@ struct CommandPaletteDrawerBody: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 4) {
                         if filtered.isEmpty {
-                            ContentUnavailableView.search(text: query).padding(.top, 36)
+                            ActionableEmptyState(
+                                symbol: "magnifyingglass",
+                                title: "没有匹配的指令",
+                                subtitle: "未找到包含「\(query)」的快捷指令",
+                                actionTitle: "清空搜索",
+                                onAction: {
+                                    withAnimation(motion ? GuardTokens.snappy : nil) {
+                                        query = ""
+                                    }
+                                }
+                            )
+                            .padding(.top, 22)
                         } else {
                             let clampedSel = min(selectedIndex, max(0, filtered.count - 1))
                             ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, cmd in

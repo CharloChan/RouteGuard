@@ -5,16 +5,203 @@ import AppKit
 typealias GuardViewState<Value> = SwiftUI.State<Value>
 
 private struct GuardMotionKey: EnvironmentKey { static let defaultValue = true }
+private struct GuardWindowVisibleKey: EnvironmentKey { static let defaultValue = true }
 extension EnvironmentValues {
     var guardMotion: Bool { get { self[GuardMotionKey.self] } set { self[GuardMotionKey.self] = newValue } }
+    var guardWindowVisible: Bool { get { self[GuardWindowVisibleKey.self] } set { self[GuardWindowVisibleKey.self] = newValue } }
+}
+
+/// Event-driven window visibility tracker (`NSWindow.occlusionState` + miniaturize + close).
+/// Zero timers, zero polling: pauses all continuous animations immediately when the window is hidden or on another Space.
+struct WindowOcclusionObserver: NSViewRepresentable {
+    @Binding var isVisible: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(isVisible: $isVisible) }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onWindowChange = { [weak coord = context.coordinator] win in
+            coord?.attach(to: win)
+        }
+        return view
+    }
+
+    func updateNSView(_ view: ObserverView, context: Context) {
+        context.coordinator.isVisible = $isVisible
+        if let win = view.window {
+            context.coordinator.attach(to: win)
+        }
+    }
+
+    final class ObserverView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var isVisible: Binding<Bool>
+        private weak var observedWindow: NSWindow?
+        nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
+
+        init(isVisible: Binding<Bool>) { self.isVisible = isVisible }
+
+        deinit {
+            for t in tokens { NotificationCenter.default.removeObserver(t) }
+        }
+
+        func attach(to window: NSWindow?) {
+            if observedWindow === window {
+                sync(window)
+                return
+            }
+            for t in tokens { NotificationCenter.default.removeObserver(t) }
+            tokens.removeAll()
+            observedWindow = window
+            guard let window else {
+                scheduleVisible(false)
+                return
+            }
+            let names: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.willCloseNotification,
+            ]
+            let center = NotificationCenter.default
+            for name in names {
+                let isClose = (name == NSWindow.willCloseNotification)
+                let tok = center.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
+                    Task { @MainActor [weak self, weak window] in
+                        if isClose {
+                            self?.scheduleVisible(false)
+                        } else {
+                            self?.sync(window)
+                        }
+                    }
+                }
+                tokens.append(tok)
+            }
+            sync(window)
+        }
+
+        private func sync(_ window: NSWindow?) {
+            guard let window else { scheduleVisible(false); return }
+            let vis = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+            scheduleVisible(vis)
+        }
+
+        private func scheduleVisible(_ value: Bool) {
+            guard isVisible.wrappedValue != value else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isVisible.wrappedValue != value else { return }
+                self.isVisible.wrappedValue = value
+            }
+        }
+    }
+}
+
+/// Pure Core Animation pulsing LED dot (runs in WindowServer compositor, 0 SwiftUI ViewGraph layout cost,
+/// cleanly removes all animations on stop or window occlusion so idle CPU stays 0.0%).
+struct PulsingStatusDot: NSViewRepresentable {
+    let color: Color
+    let isPulsing: Bool
+    var diameter: CGFloat = 6.5
+
+    func makeNSView(context: Context) -> DotNSView {
+        let view = DotNSView(diameter: diameter)
+        view.apply(color: NSColor(color), pulsing: isPulsing)
+        return view
+    }
+
+    func updateNSView(_ view: DotNSView, context: Context) {
+        view.apply(color: NSColor(color), pulsing: isPulsing)
+    }
+
+    final class DotNSView: NSView {
+        private let diameter: CGFloat
+        private let dotLayer = CALayer()
+        private var lastPulsing = false
+
+        init(diameter: CGFloat) {
+            self.diameter = diameter
+            super.init(frame: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+            wantsLayer = true
+            clipsToBounds = false
+            layer?.masksToBounds = false
+            dotLayer.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            dotLayer.cornerRadius = diameter / 2.0
+            dotLayer.masksToBounds = false
+            dotLayer.shadowOffset = .zero
+            dotLayer.shadowRadius = 4.0
+            dotLayer.shadowOpacity = 0.85
+            layer?.addSublayer(dotLayer)
+        }
+
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dotLayer.contentsScale = window?.backingScaleFactor ?? 2.0
+            dotLayer.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            dotLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            CATransaction.commit()
+        }
+
+        func apply(color: NSColor, pulsing: Bool) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let cg = color.cgColor
+            dotLayer.backgroundColor = cg
+            dotLayer.shadowColor = cg
+            CATransaction.commit()
+
+            if pulsing {
+                if !lastPulsing || dotLayer.animation(forKey: "pulse") == nil {
+                    let op = CABasicAnimation(keyPath: "opacity")
+                    op.fromValue = 1.0
+                    op.toValue = 0.55
+
+                    let sc = CABasicAnimation(keyPath: "transform.scale")
+                    sc.fromValue = 1.0
+                    sc.toValue = 0.84
+
+                    let group = CAAnimationGroup()
+                    group.animations = [op, sc]
+                    group.duration = 1.8
+                    group.autoreverses = true
+                    group.repeatCount = .infinity
+                    group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    group.isRemovedOnCompletion = false
+                    dotLayer.add(group, forKey: "pulse")
+                }
+            } else if lastPulsing || dotLayer.animation(forKey: "pulse") != nil {
+                dotLayer.removeAnimation(forKey: "pulse")
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                dotLayer.opacity = 1.0
+                dotLayer.transform = CATransform3DIdentity
+                CATransaction.commit()
+            }
+            lastPulsing = pulsing
+        }
+    }
 }
 
 enum GuardTokens {
     static let podWidth: CGFloat = 420
     static let podHeight: CGFloat = 670
     static let cardGap: CGFloat = 12
-    static let cardRadius: CGFloat = 18
-    static let innerRadius: CGFloat = 15
+    static let cardRadius: CGFloat = 16
+    static let compactCardRadius: CGFloat = 12
+    static let innerRadius: CGFloat = 16
     // Linear / Raycast calibrated OLED Surface Ladder
     static let obsidianInner = Color(red: 0.064, green: 0.072, blue: 0.094)
     // The app's motion vocabulary. Every UI animation uses one of these four; only one-shot ceremonies
@@ -1073,18 +1260,13 @@ struct FloatingTipKey: PreferenceKey {
     static func reduce(value: inout [FloatingTip], nextValue: () -> [FloatingTip]) { value.append(contentsOf: nextValue()) }
 }
 
-extension View {
-    /// Shows `text` above this view while non-nil.
-    func floatingTip(_ text: String?, id: String) -> some View {
-        anchorPreference(key: FloatingTipKey.self, value: .bounds) { anchor in
-            text.map { [FloatingTip(id: id, text: $0, anchor: anchor)] } ?? []
-        }
-    }
+private struct FloatingTipOverlayView: View {
+    let tips: [FloatingTip]
+    @Environment(\.guardMotion) private var motion
 
-    /// Put once on a window's root view: draws every `floatingTip` above all content, kept inside the window.
-    func floatingTipLayer() -> some View {
-        overlayPreferenceValue(FloatingTipKey.self) { tips in
-            GeometryReader { geo in
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
                 ForEach(tips) { tip in
                     let r = geo[tip.anchor]
                     Text(tip.text)
@@ -1097,10 +1279,27 @@ extension View {
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.7))
                         .shadow(color: .black.opacity(0.55), radius: 6, y: 3)
                         .position(x: min(max(r.midX, 60), geo.size.width - 60), y: max(12, r.minY - 13))
-                        .transition(.scale(scale: 0.9, anchor: .bottom).combined(with: .opacity))
+                        .transition(.scale(scale: 0.88, anchor: .bottom).combined(with: .opacity))
                         .allowsHitTesting(false)
                 }
             }
+            .animation(motion ? .spring(response: 0.24, dampingFraction: 0.78) : nil, value: tips.map(\.id))
+        }
+    }
+}
+
+extension View {
+    /// Shows `text` above this view while non-nil.
+    func floatingTip(_ text: String?, id: String) -> some View {
+        anchorPreference(key: FloatingTipKey.self, value: .bounds) { anchor in
+            text.map { [FloatingTip(id: id, text: $0, anchor: anchor)] } ?? []
+        }
+    }
+
+    /// Put once on a window's root view: draws every `floatingTip` above all content, kept inside the window.
+    func floatingTipLayer() -> some View {
+        overlayPreferenceValue(FloatingTipKey.self) { tips in
+            FloatingTipOverlayView(tips: tips)
         }
     }
 }
@@ -1254,6 +1453,7 @@ struct WindowChromeConfigurator: NSViewRepresentable {
             if let window = view.window {
                 window.titlebarAppearsTransparent = true
                 window.titleVisibility = .hidden
+                window.titlebarSeparatorStyle = .none
                 window.isMovableByWindowBackground = false
                 window.styleMask.insert(.fullSizeContentView)
                 window.isOpaque = false
@@ -1291,17 +1491,11 @@ struct OverlappingAppStack: View {
     var body: some View {
         let shown = Array(apps.prefix(maxVisible))
         let overflow = max(0, apps.count - shown.count)
-        HStack(spacing: groupHovered && motion ? 3.5 : -6.5) {
+        HStack(spacing: groupHovered && motion ? 4.5 : -4.5) {
             ForEach(Array(shown.enumerated()), id: \.element.id) { idx, app in
                 let isFocus = hoveredID == app.id
                 AppGlyph(path: app.path, size: chipSize, isCLI: app.isCLI, name: app.name)
-                    .padding(1.5)
-                    .background(theme.passBottom, in: RoundedRectangle(cornerRadius: chipSize * 0.30, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: chipSize * 0.30, style: .continuous)
-                            .strokeBorder(Color.white.opacity(isFocus ? 0.38 : 0.16), lineWidth: isFocus ? 0.95 : 0.65)
-                    )
-                    .shadow(color: .black.opacity(isFocus ? 0.65 : 0.42), radius: isFocus ? 7 : 3, y: isFocus ? 4 : 2)
+                    .shadow(color: .black.opacity(isFocus ? 0.62 : 0.44), radius: isFocus ? 6 : 3, y: isFocus ? 3 : 1.5)
                     .scaleEffect(isFocus && motion ? 1.13 : 1.0)
                     .offset(y: isFocus && motion ? -4.0 : 0)
                     .floatingTip(isFocus ? (app.isCLI ? "\(app.name) CLI" : app.name) : nil, id: "app-" + app.id)
@@ -1314,13 +1508,13 @@ struct OverlappingAppStack: View {
             }
             if overflow > 0 {
                 Text("+\(overflow)")
-                    .font(.system(size: max(9.5, chipSize * 0.44), weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.84))
-                    .frame(width: chipSize + 3, height: chipSize + 3)
-                    .background(theme.passTop, in: RoundedRectangle(cornerRadius: chipSize * 0.30, style: .continuous))
+                    .font(.system(size: max(9.5, chipSize * 0.42), weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .frame(width: chipSize - 1, height: chipSize - 1)
+                    .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: chipSize * 0.24, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: chipSize * 0.30, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.7)
+                        RoundedRectangle(cornerRadius: chipSize * 0.24, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.65)
                     )
                     .zIndex(1)
             }
@@ -1336,6 +1530,7 @@ struct FamilyDrawerOverlay<Content: View>: View {
     var badgeText: String? = nil
     var badgeTint: Color = .teal
     var drawerHeight: CGFloat = 470
+    var isPresented: Bool = true
     var onBack: (() -> Void)? = nil
     var trailingActionTitle: String? = nil
     var trailingActionDisabled: Bool = false
@@ -1361,6 +1556,7 @@ struct FamilyDrawerOverlay<Content: View>: View {
         badgeText: String? = nil,
         badgeTint: Color = .teal,
         drawerHeight: CGFloat = 470,
+        isPresented: Bool = true,
         onBack: (() -> Void)? = nil,
         trailingActionTitle: String? = nil,
         trailingActionDisabled: Bool = false,
@@ -1375,6 +1571,7 @@ struct FamilyDrawerOverlay<Content: View>: View {
         self.badgeText = badgeText
         self.badgeTint = badgeTint
         self.drawerHeight = drawerHeight
+        self.isPresented = isPresented
         self.onBack = onBack
         self.trailingActionTitle = trailingActionTitle
         self.trailingActionDisabled = trailingActionDisabled
@@ -1388,9 +1585,14 @@ struct FamilyDrawerOverlay<Content: View>: View {
 
     var body: some View {
         let clampedProgress = min(1, max(0, dragOffset / 300))
+        let resolvedHeight = min(drawerHeight, GuardTokens.podHeight - 58)
+        let scrimAlpha: Double = isPresented
+            ? (scheme == .dark ? 0.44 : 0.24) * (1 - Double(clampedProgress))
+            : 0.0
         ZStack(alignment: .bottom) {
-            Color.black.opacity((scheme == .dark ? 0.56 : 0.28) * (1 - Double(clampedProgress)))
+            Color.black.opacity(scrimAlpha)
                 .ignoresSafeArea()
+                .allowsHitTesting(isPresented)
                 .onTapGesture {
                     onClose()
                 }
@@ -1435,7 +1637,7 @@ struct FamilyDrawerOverlay<Content: View>: View {
                                     Text("返回")
                                 }
                             }
-                            .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                            .buttonStyle(GlassSecondaryButtonStyle(compact: true, pullEnabled: true))
                             .keyboardShortcut(.cancelAction)
                         }
                         // Sub-pages slide in from the right, returning ones from the left.
@@ -1455,7 +1657,7 @@ struct FamilyDrawerOverlay<Content: View>: View {
                             Button(trailingActionTitle, action: {
                                 onTrailingAction()
                             })
-                            .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                            .buttonStyle(GlassSecondaryButtonStyle(compact: true, pullEnabled: true))
                             .disabled(trailingActionDisabled)
                         }
                         if useIconClose {
@@ -1471,13 +1673,13 @@ struct FamilyDrawerOverlay<Content: View>: View {
                             Button("完成", action: {
                                 onClose()
                             })
-                            .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                            .buttonStyle(GlassSecondaryButtonStyle(compact: true, pullEnabled: true))
                             .keyboardShortcut(.cancelAction)
                         } else {
                             Button("关闭", action: {
                                 onClose()
                             })
-                            .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                            .buttonStyle(GlassSecondaryButtonStyle(compact: true, pullEnabled: true))
                         }
                     }
                     .padding(.horizontal, 14)
@@ -1501,7 +1703,7 @@ struct FamilyDrawerOverlay<Content: View>: View {
                             let predicted = value.predictedEndTranslation.height
                             pastCloseThreshold = false
                             if value.translation.height > closeDistance || predicted > 190 {
-                                dragProgress?.wrappedValue = 0
+                                // Hand off directly from current dragOffset into slide-out (never snap dragProgress back to 0!)
                                 onClose()
                             } else {
                                 withAnimation(motion ? GuardTokens.snappy : nil) {
@@ -1518,35 +1720,164 @@ struct FamilyDrawerOverlay<Content: View>: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: min(drawerHeight, GuardTokens.podHeight - 58))
-            .background(
-                scheme == .dark
-                    ? theme.passTop.opacity(0.98)
-                    : Color(red: 0.97, green: 0.975, blue: 0.99).opacity(0.98),
-                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(scheme == .dark ? 0.19 : 0.85), Color.primary.opacity(0.05)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.9
+            .frame(height: resolvedHeight)
+            .background {
+                let drawerShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+                ZStack {
+                    // Clearer WindowServer blur lets the 3D orbital globe & aurora gently shine through behind the glass!
+                    LiquidVisualEffectBackdrop(material: .popover, blendingMode: .withinWindow, emphasized: true)
+                    drawerShape.fill(
+                        scheme == .dark
+                            ? Color(red: 0.11, green: 0.118, blue: 0.134).opacity(0.68)
+                            : Color(red: 0.97, green: 0.975, blue: 0.99).opacity(0.92)
                     )
-            )
-            .shadow(color: .black.opacity(0.68), radius: 36, y: -8)
-            .padding(10)
-            .offset(y: dragOffset)
-            .animation(motion ? GuardTokens.snappy : nil, value: drawerHeight)
-            .transition(
-                .asymmetric(
-                    insertion: .move(edge: .bottom).combined(with: .scale(scale: 0.96, anchor: .bottom)).combined(with: .opacity),
-                    removal: .move(edge: .bottom).combined(with: .opacity)
+                    // Subtle overhead atmospheric sheen inside the drawer so GlassCards/Tabs/Inputs sit over living light
+                    drawerShape.fill(
+                        RadialGradient(
+                            colors: [
+                                Color.white.opacity(scheme == .dark ? 0.08 : 0.45),
+                                theme.atmosphere.opacity(scheme == .dark ? 0.045 : 0.0),
+                                .clear,
+                            ],
+                            center: UnitPoint(x: 0.5, y: 0.0),
+                            startRadius: 10,
+                            endRadius: 260
+                        )
+                    )
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(
+                LiquidFresnelRim(
+                    shape: RoundedRectangle(cornerRadius: 22, style: .continuous),
+                    tint: .white,
+                    intensity: scheme == .dark ? 0.66 : 0.58,
+                    chromatic: false,
+                    lineWidth: 0.80
                 )
             )
-            .onDisappear { dragProgress?.wrappedValue = 0 }
+            .shadow(color: .black.opacity(isPresented ? 0.58 : 0.0), radius: 34, y: -8)
+            .padding(10)
+            .scaleEffect(isPresented ? 1.0 : 0.975, anchor: .bottom)
+            .offset(y: isPresented ? dragOffset : (resolvedHeight + 48))
+            .opacity(isPresented ? 1.0 : 0.92)
+            .allowsHitTesting(isPresented)
+            .animation(motion ? GuardTokens.snappy : nil, value: drawerHeight)
+        }
+        .onChange(of: isPresented) { _, open in
+            if open { dragOffset = 0; pastCloseThreshold = false }
+        }
+    }
+}
+
+/// Centered floating pure neutral `GlassDialog` modal (1:1 `glass-dialog.tsx`: spring enter 0.92→1.094→1.0, crisp 150ms exit 1.0→0.97).
+struct LiquidGlassDialogOverlay<Content: View>: View {
+    let title: String
+    var badgeText: String? = nil
+    var badgeTint: Color = .secondary
+    var isPresented: Bool = true
+    var onBack: (() -> Void)? = nil
+    var escapeOnClose: Bool = false
+    let onClose: () -> Void
+    let content: Content
+
+    @Environment(\.guardMotion) private var motion
+    @GuardViewState private var hasShownOnce = false
+
+    init(
+        title: String,
+        badgeText: String? = nil,
+        badgeTint: Color = .secondary,
+        isPresented: Bool = true,
+        onBack: (() -> Void)? = nil,
+        escapeOnClose: Bool = false,
+        onClose: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.badgeText = badgeText
+        self.badgeTint = badgeTint
+        self.isPresented = isPresented
+        self.onBack = onBack
+        self.escapeOnClose = escapeOnClose
+        self.onClose = onClose
+        self.content = content()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let closedScale: CGFloat = hasShownOnce ? 0.968 : 0.92
+        ZStack {
+            // Restrained scrim keeps the 3D globe silhouette alive behind the floating crystal dialog!
+            Color.black.opacity(isPresented ? 0.36 : 0.0)
+                .ignoresSafeArea()
+                .allowsHitTesting(isPresented)
+                .onTapGesture { onClose() }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    if let onBack {
+                        Button(action: onBack) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "chevron.left").font(.system(size: 10, weight: .bold))
+                                Text("返回")
+                            }
+                        }
+                        .buttonStyle(GlassSecondaryButtonStyle(compact: true))
+                        .keyboardShortcut(.cancelAction)
+                    }
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.96))
+                        .lineLimit(1)
+                    if let badgeText {
+                        StatusPill(text: badgeText, tint: badgeTint)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: onClose) {
+                        CloseMark(size: 24)
+                    }
+                    .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, wobbleScale: 0.9))
+                    .keyboardShortcut(escapeOnClose ? .cancelAction : nil)
+                    .help("关闭")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 15)
+                .padding(.bottom, 11)
+
+                HairlineDivider()
+
+                content
+            }
+            .frame(maxWidth: 364)
+            .background {
+                ZStack {
+                    LiquidVisualEffectBackdrop(material: .popover, blendingMode: .withinWindow, emphasized: true)
+                    shape.fill(Color(red: 0.13, green: 0.138, blue: 0.154).opacity(0.72))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.14), Color.white.opacity(0.02), .clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                }
+            }
+            .clipShape(shape)
+            .overlay(
+                LiquidFresnelRim(shape: shape, tint: .white, intensity: 1.06, chromatic: false, lineWidth: 0.95)
+            )
+            .shadow(color: .black.opacity(isPresented ? 0.56 : 0.0), radius: 32, y: 14)
+            .padding(.horizontal, 22)
+            .scaleEffect(isPresented ? 1.0 : closedScale)
+            .opacity(isPresented ? 1.0 : 0.0)
+            .allowsHitTesting(isPresented)
+        }
+        .onChange(of: isPresented) { _, open in
+            if open { hasShownOnce = true }
+        }
+        .onAppear {
+            if isPresented { hasShownOnce = true }
         }
     }
 }
@@ -1596,44 +1927,70 @@ struct JewelProminentButtonStyle: ButtonStyle {
     var compact: Bool = false
     var fullWidth: Bool = false
     var accentOverride: Color? = nil
+    var pullEnabled: Bool = true
     @Environment(\.isEnabled) private var enabled
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
     @GuardViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: compact ? 8.5 : 11, style: .continuous)
+        let shape = Capsule()
         let fillColors: [Color] = {
             guard enabled else { return [Color.primary.opacity(0.08), Color.primary.opacity(0.06)] }
             if let accent = accentOverride {
                 return [accent.opacity(hovered ? 1.0 : 0.94), accent.opacity(hovered ? 0.90 : 0.84)]
             }
-            return theme.ctaGradient.map { $0.opacity(hovered ? 1.0 : 0.94) }
+            return theme.ctaGradient.map { $0.opacity(hovered ? 1.0 : 0.95) }
         }()
-        let glowColor = accentOverride ?? theme.accent
+        let glowColor = accentOverride ?? .white
 
         configuration.label
             .font(compact ? .caption.weight(.semibold) : .callout.weight(.semibold))
             .foregroundStyle(enabled ? (accentOverride != nil ? Color.black : theme.ctaText) : Color.white.opacity(0.42))
-            .padding(.horizontal, compact ? 11.5 : 15)
-            .padding(.vertical, compact ? 6 : 9)
+            .padding(.horizontal, compact ? 13 : 18)
+            .padding(.vertical, compact ? 6 : 9.5)
             .frame(maxWidth: fullWidth ? .infinity : nil)
-            .background(
-                LinearGradient(colors: fillColors, startPoint: .top, endPoint: .bottom),
-                in: shape
-            )
+            .background {
+                ZStack {
+                    shape.fill(LinearGradient(colors: fillColors, startPoint: .top, endPoint: .bottom))
+                    // Curved liquid-glass upper dome specular highlight
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(enabled ? (hovered ? 0.42 : 0.28) : 0.04),
+                                Color.white.opacity(0.02),
+                                .clear,
+                            ],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+                }
+                .clipShape(shape)
+            }
             .overlay(
-                shape.strokeBorder(
-                    Color.white.opacity(enabled ? (hovered ? 0.46 : 0.26) : 0.06),
-                    lineWidth: 0.85
+                LiquidFresnelRim(
+                    shape: shape,
+                    tint: .white,
+                    intensity: enabled ? (hovered ? 1.24 : 0.94) : 0.2,
+                    chromatic: false,
+                    lineWidth: 0.95
                 )
             )
             .shadow(
-                color: enabled ? glowColor.opacity(hovered ? 0.36 : 0.14) : .clear,
-                radius: hovered ? 13 : 6,
-                y: 3
+                color: enabled ? Color.black.opacity(hovered ? 0.36 : 0.24) : .clear,
+                radius: hovered ? 16 : 9,
+                y: 4
             )
-            .pressFeedback(configuration.isPressed, enabled: enabled)
+            .liquidJelly(
+                in: shape,
+                isPressed: configuration.isPressed,
+                enabled: enabled,
+                tint: glowColor,
+                glowIntensity: 0.50,
+                wobbleScale: compact ? 0.88 : 1.0,
+                pullEnabled: pullEnabled
+            )
             .animation(motion ? GuardTokens.tap : nil, value: hovered)
             .onHover { hovered = $0 }
     }
@@ -1667,8 +2024,16 @@ struct ConfirmPauseButton: View {
                 }
             }
         } label: {
-            Label(armed ? "确认暂停" : title, systemImage: armed ? "pause.fill" : "pause")
-                .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+            HStack(spacing: 5) {
+                Image(systemName: armed ? "pause.fill" : "pause")
+                    .font(.caption.weight(.semibold))
+                    .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                LiquidGlassSwapText(
+                    armed ? "确认暂停" : title,
+                    font: .caption.weight(.medium),
+                    color: armed ? Color.orange.opacity(0.96) : .white.opacity(0.90)
+                )
+            }
         }
         .buttonStyle(GlassSecondaryButtonStyle(compact: true, caution: armed))
         .onDisappear { disarm?.cancel(); armed = false }
@@ -1688,7 +2053,14 @@ struct SlideToPause: View {
     let action: () -> Void
     @Environment(\.isEnabled) private var enabled
     @Environment(\.guardMotion) private var motion
+    @Environment(\.guardWindowVisible) private var windowVisible
+    @Environment(\.flightDeckTheme) private var theme
     @GuardViewState private var offset: CGFloat = 0
+    @GuardViewState private var overpullLeft: CGFloat = 0
+    @GuardViewState private var dragVelocity: CGFloat = 0
+    @GuardViewState private var lastDragX: CGFloat = 0
+    @GuardViewState private var lastDragT: CFTimeInterval = 0
+    @GuardViewState private var dragging = false
     @GuardViewState private var hovered = false
     @GuardViewState private var reachedEnd = false
     @GuardViewState private var detentStage = 0
@@ -1701,32 +2073,69 @@ struct SlideToPause: View {
             let knob = height - 6
             let travel = max(1, geo.size.width - knob - 6)
             let progress = min(1, max(0, offset / travel))
-            let shape = RoundedRectangle(cornerRadius: height / 2.6, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: height / 2.0, style: .continuous)
+            let useMetal = LiquidGlassMetalCore.shared.isAvailable
+            let lensActive = dragging || progress > 0.01 || committed
+
             ZStack(alignment: .leading) {
-                shape.fill(Color.white.opacity(hovered ? 0.085 : 0.055))
-                // The track fills behind the stub as it travels.
-                shape.fill(LinearGradient(colors: [Color.orange.opacity(0.18), Color.orange.opacity(0.62)], startPoint: .leading, endPoint: .trailing))
-                    .frame(width: offset > 0 ? knob + 6 + offset : 0)
-                label(progress: progress)
-                    .frame(maxWidth: .infinity)
-                    .padding(.leading, knob * 0.6)
+                if !useMetal {
+                    shape.fill(Color.white.opacity(hovered ? 0.085 : 0.055))
+                    shape.fill(LinearGradient(colors: [Color.orange.opacity(0.18), Color.orange.opacity(0.62)], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: offset > 0 ? knob + 6 + offset : 0)
+
+                    label(progress: progress)
+                        .frame(maxWidth: .infinity)
+                        .padding(.leading, knob * 0.6)
+                }
+
                 ZStack {
-                    RoundedRectangle(cornerRadius: knob / 2.8, style: .continuous)
-                        .fill(Color.white.opacity(reachedEnd ? 0.95 : 0.88))
-                        .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
-                    Image(systemName: reachedEnd || committed ? "pause.fill" : "chevron.right.2")
-                        .font(.system(size: height * 0.3, weight: .bold))
-                        .foregroundStyle(Color.black.opacity(0.72))
-                        .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                    if !useMetal {
+                        RoundedRectangle(cornerRadius: knob / 2.0, style: .continuous)
+                            .fill(Color.white.opacity(reachedEnd ? 0.95 : 0.88))
+                            .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                    }
+                    if !(useMetal && (committed || pausing)) {
+                        Image(systemName: reachedEnd || committed ? "pause.fill" : "chevron.right.2")
+                            .font(.system(size: height * 0.3, weight: .bold))
+                            .foregroundStyle(
+                                useMetal && lensActive
+                                    ? Color.white.opacity(0.94)
+                                    : Color.black.opacity(0.76)
+                            )
+                            .shadow(color: useMetal && lensActive ? Color.black.opacity(0.62) : .clear, radius: 3.5, y: 1)
+                            .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                    }
                 }
                 .frame(width: knob, height: knob)
-                .scaleEffect(offset > 0 ? 1.04 : 1)
-                .offset(x: 3 + offset)
+                .scaleEffect(!useMetal && offset > 0 ? 1.04 : 1)
+                .offset(x: 3 + offset + overpullLeft * 0.45)
+                .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             guard enabled, !committed else { return }
-                            offset = min(travel, max(0, value.translation.width))
+                            let now = CACurrentMediaTime()
+                            if !dragging {
+                                dragging = true
+                                lastDragX = value.translation.width
+                                lastDragT = now
+                                dragVelocity = 0
+                            } else {
+                                let dt = max(0.005, now - lastDragT)
+                                let rawV = (value.translation.width - lastDragX) / CGFloat(dt)
+                                dragVelocity = dragVelocity * 0.45 + rawV * 0.55
+                                lastDragX = value.translation.width
+                                lastDragT = now
+                            }
+                            let tx = value.translation.width
+                            if tx < 0 {
+                                offset = 0
+                                // Elastic left-wall resistance (WALL_GIVE in glass-slide-to-confirm.tsx)
+                                overpullLeft = -min(12, abs(tx) * 0.24)
+                            } else {
+                                overpullLeft = 0
+                                offset = min(travel, tx)
+                            }
                             let p = offset / travel
                             let stage = p >= 0.995 ? 3 : (p >= 0.65 ? 2 : (p >= 0.30 ? 1 : 0))
                             if stage != detentStage {
@@ -1745,11 +2154,53 @@ struct SlideToPause: View {
                             }
                             onProgress?(p)
                         }
-                        .onEnded { _ in if !committed { finish(travel: travel) } }
+                        .onEnded { _ in
+                            let flickConfirm = (offset / travel) >= 0.50 && dragVelocity >= 600
+                            dragging = false
+                            dragVelocity = 0
+                            withAnimation(motion ? GuardTokens.tactile : nil) { overpullLeft = 0 }
+                            if !committed {
+                                if flickConfirm {
+                                    withAnimation(motion ? GuardTokens.snappy : nil) {
+                                        offset = travel
+                                    }
+                                    reachedEnd = true
+                                    onProgress?(1.0)
+                                }
+                                finish(travel: travel)
+                            }
+                        }
                 )
             }
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(reachedEnd || committed ? Color.orange.opacity(0.7) : Color.white.opacity(hovered || focused ? 0.22 : 0.13), lineWidth: 0.9))
+            .frame(width: geo.size.width, height: height, alignment: .leading)
+            .background {
+                if useMetal {
+                    LiquidGlassSlideBackdrop(
+                        title: (committed || pausing) ? "正在暂停…" : title,
+                        progress: progress,
+                        velocity: dragVelocity,
+                        overpullLeft: overpullLeft,
+                        active: lensActive,
+                        reachedEnd: reachedEnd || committed,
+                        isPending: committed || pausing,
+                        hovered: windowVisible && (hovered || focused),
+                        height: height,
+                        accent: theme.accent,
+                        surface: theme.passBottom,
+                        reducedMotion: !motion
+                    )
+                    .padding(-12)
+                    .allowsHitTesting(false)
+                }
+            }
+            .overlay {
+                if !useMetal {
+                    shape.strokeBorder(reachedEnd || committed ? Color.orange.opacity(0.7) : Color.white.opacity(hovered || focused ? 0.22 : 0.13), lineWidth: 0.9)
+                } else if focused {
+                    shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                }
+            }
             .onHover { hovered = $0 }
             .focusable()
             .focused($focused)
@@ -1789,7 +2240,7 @@ struct SlideToPause: View {
         ZStack {
             text.foregroundStyle(.white.opacity(0.78))
             // A light sweep shows the direction, only while the pointer is on the control.
-            if hovered && motion && offset == 0 {
+            if hovered && motion && windowVisible && offset == 0 {
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { tl in
                     let p = (tl.date.timeIntervalSinceReferenceDate * 0.6).truncatingRemainder(dividingBy: 1.0)
                     text.foregroundStyle(.white)
@@ -1836,44 +2287,75 @@ struct GlassSecondaryButtonStyle: ButtonStyle {
     var destructive: Bool = false
     /// Orange, for pausing protection: deliberate but not destructive.
     var caution: Bool = false
+    var pullEnabled: Bool = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.guardMotion) private var motion
     @GuardViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: compact ? 8 : 11, style: .continuous)
+        let shape = Capsule()
         let tint: Color? = destructive ? .red : (caution ? .orange : nil)
         configuration.label
             .font(compact ? .caption.weight(.medium) : .callout.weight(.medium))
             .foregroundStyle(
                 !enabled ? Color.secondary.opacity(0.45)
-                    : (tint.map { $0.opacity(0.92) } ?? (hovered ? Color.primary : Color.primary.opacity(0.86)))
+                    : (tint.map { $0.opacity(0.95) } ?? (hovered ? Color.primary : Color.primary.opacity(0.90)))
             )
-            .padding(.horizontal, compact ? 10 : 14)
+            .padding(.horizontal, compact ? 12 : 16)
             .padding(.vertical, compact ? 5.5 : 9)
             .frame(maxWidth: fullWidth ? .infinity : nil)
-            .background(
-                (tint.map { $0.opacity(hovered ? 0.15 : 0.09) } ?? Color.primary.opacity(scheme == .dark ? (hovered ? 0.11 : 0.065) : (hovered ? 0.09 : 0.05))),
-                in: shape
-            )
+            .background {
+                ZStack {
+                    shape.fill(
+                        tint.map { $0.opacity(hovered ? 0.18 : 0.11) }
+                            ?? Color.white.opacity(scheme == .dark ? (hovered ? 0.13 : 0.075) : (hovered ? 0.10 : 0.055))
+                    )
+                    // Specular upper glass catch
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(hovered ? 0.16 : 0.08),
+                                Color.white.opacity(0.01),
+                                .clear,
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+                .clipShape(shape)
+            }
             .overlay(
-                shape.strokeBorder(
-                    tint.map { $0.opacity(0.24) } ?? Color.primary.opacity(hovered ? 0.15 : 0.09),
-                    lineWidth: 0.75
+                LiquidFresnelRim(
+                    shape: shape,
+                    tint: tint ?? .white,
+                    intensity: !enabled ? 0.22 : (hovered ? 1.02 : 0.68),
+                    chromatic: tint != nil,
+                    lineWidth: 0.85
                 )
             )
-            .pressFeedback(configuration.isPressed, enabled: enabled)
+            .shadow(color: Color.black.opacity(hovered ? 0.22 : 0.10), radius: hovered ? 10 : 4, y: 2.5)
+            .liquidJelly(
+                in: shape,
+                isPressed: configuration.isPressed,
+                enabled: enabled,
+                tint: tint ?? .white,
+                glowIntensity: 0.42,
+                wobbleScale: compact ? 0.85 : 0.95,
+                pullEnabled: pullEnabled
+            )
+            .animation(motion ? GuardTokens.tap : nil, value: hovered)
             .onHover { hovered = $0 }
     }
 }
 
-/// Architectural Double-Bezel Monolith Card.
+/// Single-layer pure neutral Smoked Liquid Glass Card (zero nested Double-Bezel clutter!).
 struct MonolithCard<Content: View>: View {
     var beamActive: Bool = false
     var tint: Color = .teal
     let content: Content
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.flightDeckTheme) private var theme
 
     init(beamActive: Bool = false, tint: Color = .teal, @ViewBuilder content: () -> Content) {
         self.beamActive = beamActive
@@ -1882,53 +2364,40 @@ struct MonolithCard<Content: View>: View {
     }
 
     var body: some View {
-        let outerShape = RoundedRectangle(cornerRadius: GuardTokens.cardRadius, style: .continuous)
-        let innerShape = RoundedRectangle(cornerRadius: GuardTokens.innerRadius, style: .continuous)
-        let innerFill: Color = scheme == .dark
-            ? theme.cardInner.opacity(0.92)
-            : Color.white.opacity(0.90)
+        let shape = RoundedRectangle(cornerRadius: GuardTokens.cardRadius, style: .continuous)
+        let fillCol: Color = scheme == .dark
+            ? Color(red: 0.15, green: 0.156, blue: 0.172).opacity(0.50)
+            : Color.white.opacity(0.86)
 
         content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(innerFill, in: innerShape)
-            .clipShape(innerShape)
-            .overlay(
-                innerShape.strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(scheme == .dark ? 0.095 : 0.80),
-                            beamActive ? tint.opacity(0.16) : Color.primary.opacity(0.03),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-            )
-            .padding(3)
-            .background(
-                scheme == .dark ? Color.white.opacity(0.032) : Color.black.opacity(0.024),
-                in: outerShape
-            )
-            .overlay {
-                    outerShape.strokeBorder(
+            .background {
+                ZStack {
+                    shape.fill(fillCol)
+                    shape.fill(
                         LinearGradient(
                             colors: [
-                                beamActive ? tint.opacity(0.36) : Color.white.opacity(scheme == .dark ? 0.12 : 0.85),
-                                Color.primary.opacity(0.04),
+                                Color.white.opacity(scheme == .dark ? 0.068 : 0.45),
+                                Color.white.opacity(0.012),
+                                .clear,
                             ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.85
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
                     )
-                    .allowsHitTesting(false)
+                }
             }
-            .shadow(
-                color: beamActive ? tint.opacity(0.12) : .black.opacity(scheme == .dark ? 0.22 : 0.06),
-                radius: beamActive ? 16 : 9,
-                y: 4
+            .clipShape(shape)
+            .overlay(
+                LiquidFresnelRim(
+                    shape: shape,
+                    tint: .white,
+                    intensity: beamActive ? 0.96 : 0.78,
+                    chromatic: false,
+                    lineWidth: 0.92
+                )
             )
+            .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.06), radius: 14, y: 6)
     }
 }
 
@@ -1987,35 +2456,37 @@ struct SpotlightCell<Content: View>: View {
     }
 }
 
-/// Padded Cult UI Double-Bezel Card.
+/// Single-layer pure neutral `GlassCard` aligned to `glass-card.tsx` DARK optics (zero Double-Bezel!).
 struct GuardCard<Content: View>: View {
     var padding: CGFloat = 14
     var accent: Color? = nil
     var interactive: Bool = false
+    var cornerRadius: CGFloat? = nil
     let content: Content
     @Environment(\.colorScheme) private var scheme
     @Environment(\.guardMotion) private var motion
-    @Environment(\.flightDeckTheme) private var theme
     @GuardViewState private var pointer: CGPoint? = nil
 
-    init(padding: CGFloat = 14, accent: Color? = nil, interactive: Bool = false, @ViewBuilder content: () -> Content) {
+    init(
+        padding: CGFloat = 14,
+        accent: Color? = nil,
+        interactive: Bool = false,
+        cornerRadius: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
         self.padding = padding
         self.accent = accent
         self.interactive = interactive
+        self.cornerRadius = cornerRadius
         self.content = content()
     }
 
     var body: some View {
-        let outerShape = RoundedRectangle(cornerRadius: GuardTokens.cardRadius, style: .continuous)
-        let innerShape = RoundedRectangle(cornerRadius: GuardTokens.innerRadius, style: .continuous)
+        let resolvedRadius = cornerRadius ?? (padding > 0 && padding <= 11 ? GuardTokens.compactCardRadius : GuardTokens.cardRadius)
+        let shape = RoundedRectangle(cornerRadius: resolvedRadius, style: .continuous)
         let isHovered = interactive && pointer != nil
-        let glowTint = accent ?? (scheme == .dark ? theme.accent : Color.primary)
-
-        let outerFill: Color = scheme == .dark
-            ? Color.white.opacity(isHovered ? 0.05 : 0.03)
-            : Color.black.opacity(isHovered ? 0.035 : 0.022)
-        let innerFill: Color = scheme == .dark
-            ? theme.cardInner.opacity(isHovered ? 0.96 : 0.88)
+        let fillCol: Color = scheme == .dark
+            ? Color(red: 0.148, green: 0.154, blue: 0.170).opacity(isHovered ? 0.58 : 0.48)
             : Color.white.opacity(isHovered ? 0.92 : 0.84)
 
         content
@@ -2026,55 +2497,56 @@ struct GuardCard<Content: View>: View {
                     let w = max(geo.size.width, 1)
                     let h = max(geo.size.height, 1)
                     ZStack {
-                        innerShape.fill(innerFill)
+                        shape.fill(fillCol)
+                        // Curved upper optical glass reflection sheen
+                        shape.fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(scheme == .dark ? (isHovered ? 0.10 : 0.068) : 0.45),
+                                    Color.white.opacity(0.012),
+                                    .clear,
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
                         if let accent {
-                            innerShape.fill(
+                            shape.fill(
                                 LinearGradient(
-                                    colors: [accent.opacity(0.10), accent.opacity(0.02), .clear],
+                                    colors: [accent.opacity(0.08), .clear],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
                             )
                         }
                         if interactive, motion, let pt = pointer {
-                            innerShape.fill(
+                            shape.fill(
                                 RadialGradient(
-                                    colors: [glowTint.opacity(scheme == .dark ? 0.16 : 0.09), .clear],
+                                    colors: [
+                                        Color.white.opacity(scheme == .dark ? 0.11 : 0.05),
+                                        Color.white.opacity(0.03),
+                                        .clear,
+                                    ],
                                     center: UnitPoint(x: pt.x / w, y: pt.y / h),
                                     startRadius: 4,
-                                    endRadius: max(w, h) * 0.7
+                                    endRadius: max(w, h) * 0.72
                                 )
                             )
                         }
                     }
-                    .overlay(
-                        innerShape.strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    accent != nil ? accent!.opacity(0.28) : Color.primary.opacity(scheme == .dark ? 0.10 : 0.08),
-                                    Color.primary.opacity(0.03),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.75
-                        )
-                    )
                 }
             }
-            .padding(3)
-            .background(outerFill, in: outerShape)
-            .clipShape(outerShape)
+            .clipShape(shape)
             .overlay(
-                outerShape.strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(scheme == .dark ? (isHovered ? 0.15 : 0.10) : 0.85), Color.primary.opacity(0.03)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
+                LiquidFresnelRim(
+                    shape: shape,
+                    tint: .white,
+                    intensity: isHovered ? 1.0 : 0.80,
+                    chromatic: false,
+                    lineWidth: 0.92
                 )
             )
+            .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.06), radius: 14, y: 6)
             .onContinuousHover { phase in
                 guard interactive else { return }
                 switch phase {
@@ -2085,7 +2557,7 @@ struct GuardCard<Content: View>: View {
     }
 }
 
-/// Generic multi-option liquid glass segmented pill (ZERO system blue).
+/// Generic multi-option Liquid Glass traveling-lens segmented pill (`GlassLens` travel + GLOW_BRIEF landing shimmer).
 struct FluidChoicePill<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [(value: Value, title: String)]
@@ -2098,10 +2570,54 @@ struct FluidChoicePill<Value: Hashable>: View {
     /// arrives, or after a few seconds so a rejected change visibly glides back.
     @GuardViewState private var pending: Value? = nil
     @GuardViewState private var pressed: Value? = nil
+    @GuardViewState private var lensSwell = false
+    @GuardViewState private var landingGlow = false
+    @GuardViewState private var glowTask: Task<Void, Never>? = nil
 
     var body: some View {
-        let hPad: CGFloat = options.count >= 4 ? 9.5 : 12
         let shown = pending ?? selection
+        if LiquidGlassMetalCore.shared.isAvailable && !options.isEmpty {
+            let titles = options.map(\.title)
+            let selectedIdx = options.firstIndex(where: { $0.value == shown }) ?? 0
+            let trackW = LiquidGlassTabsRepresentable.trackWidth(for: titles, badgeIndex: badgeIndex)
+            let trackH = LiquidGlassTabsRepresentable.pillHeight
+            let canvasW = trackW + LiquidGlassTabsRepresentable.horizontalPad * 2
+            let canvasH = trackH + LiquidGlassTabsRepresentable.verticalPad * 2
+
+            LiquidGlassTabsRepresentable(
+                titles: titles,
+                selectedIndex: selectedIdx,
+                badgeIndex: badgeIndex,
+                accent: theme.accent,
+                surface: theme.cardInner,
+                reducedMotion: !motion
+            ) { idx in
+                guard options.indices.contains(idx) else { return }
+                let chosen = options[idx].value
+                guard chosen != shown else { return }
+                GuardHaptics.levelChange()
+                GuardSoundEngine.tick()
+                withAnimation(motion ? GuardTokens.snappy : nil) { pending = chosen }
+                selection = chosen
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    if pending == chosen { withAnimation(motion ? GuardTokens.snappy : nil) { pending = nil } }
+                }
+            }
+            .frame(width: canvasW, height: canvasH)
+            .frame(width: trackW, height: trackH)
+            .contentShape(Capsule())
+            .onChange(of: selection) { _, _ in withAnimation(motion ? GuardTokens.snappy : nil) { pending = nil } }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(options.indices.contains(selectedIdx) ? options[selectedIdx].title : "")
+            .accessibilityAddTraits(.isButton)
+        } else {
+            fallbackBody(shown: shown)
+        }
+    }
+
+    private func fallbackBody(shown: Value) -> some View {
+        let hPad: CGFloat = options.count >= 4 ? 9.5 : 12
         return HStack(spacing: 2) {
             ForEach(Array(options.enumerated()), id: \.offset) { idx, option in
                 let isSelected = shown == option.value
@@ -2109,6 +2625,7 @@ struct FluidChoicePill<Value: Hashable>: View {
                     guard option.value != shown else { return }
                     GuardHaptics.levelChange()
                     GuardSoundEngine.tick()
+                    triggerLensTravel()
                     withAnimation(motion ? GuardTokens.snappy : nil) { pending = option.value }
                     selection = option.value
                     let requested = option.value
@@ -2132,12 +2649,53 @@ struct FluidChoicePill<Value: Hashable>: View {
                     .contentShape(Capsule())
                     .background {
                         if isSelected {
-                            Capsule()
-                                .fill(scheme == .dark ? theme.accent.opacity(0.18) : Color.white)
-                                .overlay(Capsule().strokeBorder(scheme == .dark ? theme.accent.opacity(0.42) : Color.primary.opacity(0.09), lineWidth: 0.75))
-                                .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.08), radius: 2, y: 1)
-                                .matchedGeometryEffect(id: "activeFluidChoice", in: choiceNS)
-                                .scaleEffect(pressed == option.value ? 0.94 : 1, anchor: .center)
+                            ZStack {
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: scheme == .dark
+                                                ? [
+                                                    theme.accent.opacity(lensSwell ? 0.30 : 0.22),
+                                                    Color.white.opacity(lensSwell ? 0.16 : 0.08),
+                                                    theme.accent.opacity(0.14),
+                                                ]
+                                                : [Color.white, Color.white.opacity(0.92)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                                // Curved liquid-glass top specular dome + GLOW_BRIEF landing flash
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [
+                                                Color.white.opacity(landingGlow ? 0.36 : (lensSwell ? 0.28 : 0.16)),
+                                                .clear,
+                                            ],
+                                            startPoint: .top,
+                                            endPoint: .center
+                                        )
+                                    )
+                                LiquidFresnelRim(
+                                    shape: Capsule(),
+                                    tint: theme.accent,
+                                    intensity: landingGlow ? 1.45 : (lensSwell ? 1.28 : 0.95),
+                                    chromatic: true,
+                                    lineWidth: 0.9
+                                )
+                            }
+                            .shadow(
+                                color: theme.accent.opacity(landingGlow ? 0.42 : (lensSwell ? 0.28 : 0.14)),
+                                radius: landingGlow ? 9 : 4,
+                                y: 1.5
+                            )
+                            .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.08), radius: 2.5, y: 1)
+                            .matchedGeometryEffect(id: "activeFluidChoice", in: choiceNS)
+                            .scaleEffect(
+                                x: pressed == option.value ? 0.95 : (lensSwell ? 1.04 : 1.0),
+                                y: pressed == option.value ? 0.94 : (lensSwell ? 1.16 : 1.0),
+                                anchor: .center
+                            )
                         }
                     }
                     .contentShape(Capsule())
@@ -2151,126 +2709,336 @@ struct FluidChoicePill<Value: Hashable>: View {
         // Any change of the stored value glides too, including ones that arrive from the backend.
         .animation(motion ? GuardTokens.snappy : nil, value: shown)
         .onChange(of: selection) { _, _ in withAnimation(motion ? GuardTokens.snappy : nil) { pending = nil } }
+        .onDisappear { glowTask?.cancel() }
         .padding(3)
         .fixedSize(horizontal: true, vertical: false)
-        .background(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75))
+        .background {
+            ZStack {
+                Capsule().fill(Color.white.opacity(scheme == .dark ? 0.06 : 0.05))
+                Capsule().fill(
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.18), .clear, Color.white.opacity(0.04)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+        }
+        .overlay(
+            LiquidFresnelRim(shape: Capsule(), tint: .white, intensity: 0.52, chromatic: false, lineWidth: 0.75)
+        )
+    }
+
+    /// Out-of-phase droplet swell during travel followed by `GLOW_BRIEF` (75ms peak -> 620ms decay).
+    private func triggerLensTravel() {
+        guard motion else { return }
+        glowTask?.cancel()
+        withAnimation(.spring(response: 0.18, dampingFraction: 0.52)) { lensSwell = true }
+        glowTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.075)) { landingGlow = true }
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.70)) { lensSwell = false }
+            try? await Task.sleep(nanoseconds: 85_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.62)) { landingGlow = false }
+        }
     }
 }
 
-/// Theme-synchronized circular check indicator.
+/// Zero-visual-overhead button style that forwards live press state to nested Liquid Glass controls (e.g. Checkbox cap).
+struct PressTrackingButtonStyle: ButtonStyle {
+    @Binding var isPressed: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed) { _, down in
+                isPressed = down
+            }
+    }
+}
+
+/// Theme-synchronized Liquid Glass circular/rounded-square check cap (`Checkbox.tsx` 1:1 port: overhanging magnifying lens + drawn check).
 struct TealCheckCircle: View {
     let checked: Bool
     var disabled: Bool = false
+    var isPressed: Bool = false
+    var isHovered: Bool = false
+    var isCircle: Bool = true
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(checked ? theme.accent : Color.clear)
-                .frame(width: 18, height: 18)
-            Circle()
-                .strokeBorder(
-                    checked ? theme.accent.opacity(0.65) : Color.primary.opacity(disabled ? 0.12 : 0.24),
-                    lineWidth: 1.25
+        Group {
+            if LiquidGlassMetalCore.shared.isAvailable {
+                LiquidGlassCheckCapRepresentable(
+                    checked: checked,
+                    disabled: disabled,
+                    accent: theme.accent,
+                    surface: theme.cardInner,
+                    reducedMotion: !motion,
+                    isPressed: isPressed && !disabled,
+                    isHovered: isHovered && !disabled,
+                    isCircle: isCircle
                 )
-                .frame(width: 18, height: 18)
-            if checked {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(Color(red: 0.04, green: 0.05, blue: 0.07))
-                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+                .frame(width: LiquidGlassCheckCapRepresentable.canvasSize, height: LiquidGlassCheckCapRepresentable.canvasSize)
+                .frame(width: 19, height: 19)
+                .allowsHitTesting(false)
+            } else {
+                let cornerR: CGFloat = isCircle ? 9 : 5.5
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                        .fill(checked ? theme.accent : Color.clear)
+                        .frame(width: 18, height: 18)
+                    RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                        .strokeBorder(
+                            checked ? theme.accent.opacity(0.65) : Color.primary.opacity(disabled ? 0.12 : 0.24),
+                            lineWidth: 1.25
+                        )
+                        .frame(width: 18, height: 18)
+                    if checked {
+                        AnimatedCheckGlyph(drawn: checked)
+                            .stroke(Color(red: 0.04, green: 0.05, blue: 0.07), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                            .frame(width: 10, height: 10)
+                    }
+                }
+                .animation(motion ? GuardTokens.tactile : nil, value: checked)
             }
         }
         .opacity(disabled ? 0.45 : 1)
-        .animation(motion ? GuardTokens.tactile : nil, value: checked)
     }
 }
 
-/// Theme-synchronized tactile toggle switch.
+/// Theme-synchronized Metal SDF Liquid Glass toggle switch (knob swells into clear refracting glass mid-flip).
 struct TealToggleSwitch: View {
     @Binding var isOn: Bool
     var disabled: Bool = false
     @Environment(\.guardMotion) private var motion
     @Environment(\.flightDeckTheme) private var theme
-    /// While pressed the knob stretches toward where it will go, like a real switch.
+    /// Fallback press stretch when Metal is unavailable.
     @GuardViewState private var pressing = false
 
     var body: some View {
-        Button {
-            guard !disabled else { return }
-            let next = !isOn
-            withAnimation(motion ? GuardTokens.snappy : nil) { isOn = next }
-            GuardHaptics.levelChange()
-            GuardSoundEngine.toggle(on: next)
-        } label: {
-            ZStack(alignment: isOn ? .trailing : .leading) {
-                Capsule()
-                    .fill(
-                        isOn
-                            ? LinearGradient(colors: [theme.accent, theme.accent.opacity(0.72)], startPoint: .top, endPoint: .bottom)
-                            : LinearGradient(colors: [Color.primary.opacity(0.14), Color.primary.opacity(0.12)], startPoint: .top, endPoint: .bottom)
-                    )
-                    .frame(width: 36, height: 21)
-                    .overlay(
-                        Capsule().strokeBorder(
-                            isOn ? Color.white.opacity(0.24) : Color.primary.opacity(0.10),
-                            lineWidth: 0.75
-                        )
-                    )
-                Capsule()
-                    .fill(Color.white)
-                    .frame(width: pressing && motion ? 22 : 17, height: 17)
-                    .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
-                    .padding(2)
+        Group {
+            if LiquidGlassMetalCore.shared.isAvailable {
+                LiquidGlassSwitchRepresentable(
+                    isOn: isOn,
+                    disabled: disabled,
+                    accent: theme.accent,
+                    surface: theme.cardInner,
+                    reducedMotion: !motion
+                ) { next in
+                    withAnimation(motion ? GuardTokens.snappy : nil) { isOn = next }
+                    GuardHaptics.levelChange()
+                    GuardSoundEngine.toggle(on: next)
+                }
+                .frame(width: LiquidGlassSwitchRepresentable.canvasSize.width, height: LiquidGlassSwitchRepresentable.canvasSize.height)
+                .frame(width: LiquidGlassSwitchRepresentable.trackSize.width, height: LiquidGlassSwitchRepresentable.trackSize.height)
+                .contentShape(Capsule())
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityValue(isOn ? "已开启" : "已关闭")
+                .accessibilityAction {
+                    guard !disabled else { return }
+                    let next = !isOn
+                    withAnimation(motion ? GuardTokens.snappy : nil) { isOn = next }
+                    GuardHaptics.levelChange()
+                    GuardSoundEngine.toggle(on: next)
+                }
+            } else {
+                Button {
+                    guard !disabled else { return }
+                    let next = !isOn
+                    withAnimation(motion ? GuardTokens.snappy : nil) { isOn = next }
+                    GuardHaptics.levelChange()
+                    GuardSoundEngine.toggle(on: next)
+                } label: {
+                    ZStack(alignment: isOn ? .trailing : .leading) {
+                        Capsule()
+                            .fill(
+                                isOn
+                                    ? LinearGradient(colors: [theme.accent, theme.accent.opacity(0.72)], startPoint: .top, endPoint: .bottom)
+                                    : LinearGradient(colors: [Color.primary.opacity(0.14), Color.primary.opacity(0.12)], startPoint: .top, endPoint: .bottom)
+                            )
+                            .frame(width: 36, height: 21)
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    isOn ? Color.white.opacity(0.24) : Color.primary.opacity(0.10),
+                                    lineWidth: 0.75
+                                )
+                            )
+                        Capsule()
+                            .fill(Color.white)
+                            .frame(width: pressing && motion ? 22 : 17, height: 17)
+                            .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                            .padding(2)
+                    }
+                    .animation(motion ? GuardTokens.tactile : nil, value: pressing)
+                }
+                .buttonStyle(.plain)
+                .simultaneousGesture(DragGesture(minimumDistance: 0)
+                    .onChanged { _ in if !pressing && !disabled { pressing = true } }
+                    .onEnded { _ in pressing = false })
+                .accessibilityValue(isOn ? "已开启" : "已关闭")
             }
-            .animation(motion ? GuardTokens.tactile : nil, value: pressing)
         }
-        .buttonStyle(.plain)
-        .simultaneousGesture(DragGesture(minimumDistance: 0)
-            .onChanged { _ in if !pressing && !disabled { pressing = true } }
-            .onEnded { _ in pressing = false })
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
-        .accessibilityValue(isOn ? "已开启" : "已关闭")
     }
 }
 
 /// Floating Dynamic Island / Sonner + NotchNook liquid-spring toast capsule.
+/// 1:1 `glass-toast.tsx` presenter: ARRIVE (`0.8 -> 1.0` spring ω=16 ζ=0.6), smooth in-place message morph,
+/// and LEAVE (`150ms`: close `(×)` hides immediately, text blurs `0 -> 8pt`, glass expands `1.0 -> 1.03` & dissolves).
+struct LiquidToastPresenter: View {
+    let message: String
+    let isAlert: Bool
+    let canDismiss: Bool
+    let topPadding: CGFloat
+    let rippleTrigger: Int
+    let rippleTint: Color
+    var onDismiss: (() -> Void)? = nil
+    var onHover: ((Bool) -> Void)? = nil
+
+    @Environment(\.guardMotion) private var motion
+    @GuardViewState private var renderedMessage: String = ""
+    @GuardViewState private var renderedAlert: Bool = false
+    @GuardViewState private var renderedCanDismiss: Bool = true
+    @GuardViewState private var phase: Int = 0 // 0 = hidden, 1 = visible, 2 = leaving
+    @GuardViewState private var leaveTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        ZStack {
+            LiquidToastRippleOverlay(trigger: rippleTrigger, tint: rippleTint)
+                .padding(.top, topPadding)
+
+            if !renderedMessage.isEmpty {
+                DynamicIslandPill(
+                    message: renderedMessage,
+                    isAlert: renderedAlert,
+                    isVisible: phase == 1,
+                    isLeaving: phase == 2,
+                    onDismiss: renderedCanDismiss ? onDismiss : nil,
+                    onHover: onHover
+                )
+                .padding(.top, topPadding)
+            }
+        }
+        .onAppear {
+            if !message.isEmpty {
+                present(message: message, alert: isAlert, dismissible: canDismiss)
+            }
+        }
+        .onChange(of: message) { _, next in
+            if !next.isEmpty {
+                present(message: next, alert: isAlert, dismissible: canDismiss)
+            } else {
+                dismissAnimated()
+            }
+        }
+        .onChange(of: isAlert) { _, nextAlert in
+            if !message.isEmpty {
+                renderedAlert = nextAlert
+                renderedCanDismiss = canDismiss
+            }
+        }
+        .onDisappear { leaveTask?.cancel() }
+    }
+
+    private func present(message: String, alert: Bool, dismissible: Bool) {
+        leaveTask?.cancel()
+        leaveTask = nil
+        let alreadyVisible = (phase == 1 && !renderedMessage.isEmpty)
+        renderedMessage = message
+        renderedAlert = alert
+        renderedCanDismiss = dismissible
+        guard motion else {
+            phase = 1
+            return
+        }
+        if alreadyVisible { return }
+        var noAnim = Transaction()
+        noAnim.disablesAnimations = true
+        withTransaction(noAnim) { phase = 0 }
+        Task { @MainActor in
+            await Task.yield()
+            guard !renderedMessage.isEmpty else { return }
+            // Exact `glass-toast.tsx` ARRIVE spring: mass 1, stiffness 256, damping 19.2 (ω=16, ζ=0.6)
+            withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 256.0, damping: 19.2)) {
+                phase = 1
+            }
+        }
+    }
+
+    private func dismissAnimated() {
+        leaveTask?.cancel()
+        guard !renderedMessage.isEmpty else {
+            phase = 0
+            return
+        }
+        guard motion else {
+            renderedMessage = ""
+            phase = 0
+            return
+        }
+        // Exact `glass-toast.tsx` LEAVE: 150ms cubic-bezier(0.23, 1, 0.32, 1) blur + scale 1.03 + fade out
+        withAnimation(.timingCurve(0.23, 1.0, 0.32, 1.0, duration: 0.15)) {
+            phase = 2
+        }
+        leaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            guard !Task.isCancelled else { return }
+            var noAnim = Transaction()
+            noAnim.disablesAnimations = true
+            withTransaction(noAnim) {
+                renderedMessage = ""
+                phase = 0
+            }
+        }
+    }
+}
+
 struct DynamicIslandPill: View {
     let message: String
     let isAlert: Bool
+    var isVisible: Bool = true
+    var isLeaving: Bool = false
     var onDismiss: (() -> Void)? = nil
     var onHover: ((Bool) -> Void)? = nil
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
-    @GuardViewState private var appeared = false
+    @Environment(\.guardWindowVisible) private var windowVisible
     @GuardViewState private var dragY: CGFloat = 0
 
     var body: some View {
         let tint = isAlert ? Color.orange : theme.accent
+        let pillScale: CGFloat = isLeaving ? 1.03 : (isVisible ? 1.0 : 0.80)
+        let pillOpacity: Double = isLeaving ? 0.0 : (isVisible ? max(0.35, 1.0 - Double(max(0, -dragY)) / 48.0) : 0.0)
         HStack(spacing: 8) {
             if isAlert {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
-                    .symbolEffect(.pulse, isActive: motion)
+                    .symbolEffect(.pulse, isActive: motion && isVisible && windowVisible)
+                    .blur(radius: isLeaving ? 6 : 0)
             } else {
                 ZStack {
                     Circle()
                         .fill(tint.opacity(0.18))
                         .frame(width: 17, height: 17)
-                    AnimatedCheckGlyph(drawn: appeared, lineWidth: 1.8)
+                    AnimatedCheckGlyph(drawn: isVisible, lineWidth: 1.8)
                         .stroke(tint, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
                         .frame(width: 8.5, height: 8.5)
                 }
+                .blur(radius: isLeaving ? 6 : 0)
             }
-            Text(message)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.95))
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+            LiquidGlassSwapText(
+                message,
+                font: .caption.weight(.medium),
+                color: .white.opacity(0.95)
+            )
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .blur(radius: isLeaving ? 8 : 0)
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
@@ -2281,32 +3049,23 @@ struct DynamicIslandPill: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                // `glass-toast.tsx`: close cross disappears on frame 0 of LEAVE
+                .opacity(isLeaving ? 0.0 : 1.0)
+                .animation(nil, value: isLeaving)
+                .allowsHitTesting(!isLeaving)
                 .accessibilityLabel("关闭提示")
                 .help("关闭提示")
             }
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 8)
-        .background {
-            Capsule()
-                .fill(theme.passTop.opacity(0.96))
-                .overlay(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.10), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .clipShape(Capsule())
-                )
-        }
-        .overlay(
-            Capsule().strokeBorder(tint.opacity(appeared ? 0.44 : 0.80), lineWidth: 1.0)
-        )
-        .shadow(color: tint.opacity(0.16), radius: 12, y: 2)
-        .shadow(color: .black.opacity(0.58), radius: 16, y: 8)
-        .scaleEffect(appeared ? 1.0 : 0.93)
+        .liquidGlass(in: Capsule(), tier: .clear, tint: isAlert ? Color.orange : nil, interactive: true)
+        .shadow(color: (isAlert ? Color.orange : Color.black).opacity(isVisible ? 0.24 : 0.0), radius: 14, y: 4)
+        .shadow(color: .black.opacity(isVisible ? 0.50 : 0.0), radius: 18, y: 8)
+        .scaleEffect(pillScale)
         .offset(y: min(8, dragY))
-        .opacity(appeared ? max(0.35, 1.0 - Double(max(0, -dragY)) / 48.0) : 0)
+        .opacity(pillOpacity)
+        .allowsHitTesting(isVisible && !isLeaving)
         .gesture(
             DragGesture(minimumDistance: 6)
                 .onChanged { v in
@@ -2321,12 +3080,8 @@ struct DynamicIslandPill: View {
                     }
                 }
         )
-        .onAppear {
-            if motion {
-                withAnimation(GuardTokens.snappy) { appeared = true }
-            } else {
-                appeared = true
-            }
+        .onChange(of: isVisible) { _, vis in
+            if vis { dragY = 0 }
         }
         .onHover { onHover?($0) }
         .padding(.horizontal, 18)
@@ -2348,10 +3103,18 @@ struct StatusPill: View {
                 Image(systemName: symbol)
                     .font(.system(size: 10, weight: .semibold))
             }
-            Text(text)
-                .font(.caption2.weight(.medium))
-                .lineLimit(1)
-                .rollingNumber(text, motion: motion)
+            if text.allSatisfy({ $0.isNumber || $0 == "/" }) && text.contains(where: \.isNumber) {
+                LiquidRollingNumber(
+                    text: text,
+                    font: .caption2.monospacedDigit().weight(.medium),
+                    color: tint == .secondary ? Color.white.opacity(0.66) : tint
+                )
+            } else {
+                Text(text)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .rollingNumber(text, motion: motion)
+            }
         }
         // Badges pop in instead of appearing flat.
         .scaleEffect(shown || !motion ? 1 : 0.8)
@@ -2361,8 +3124,27 @@ struct StatusPill: View {
         .frame(minWidth: minWidth)
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
-        .background(tint.opacity(tint == .secondary ? 0.10 : 0.13), in: Capsule())
-        .overlay(Capsule().strokeBorder(tint.opacity(tint == .secondary ? 0.12 : 0.24), lineWidth: 0.75))
+        .background {
+            ZStack {
+                Capsule().fill(Color.white.opacity(tint == .secondary ? 0.065 : 0.085))
+                Capsule().fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.12), .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+        }
+        .overlay(
+            LiquidFresnelRim(
+                shape: Capsule(),
+                tint: .white,
+                intensity: tint == .secondary ? 0.45 : 0.65,
+                chromatic: false,
+                lineWidth: 0.75
+            )
+        )
     }
 }
 
@@ -2373,8 +3155,11 @@ struct CopyableIPBadge: View {
     var editorialHero: Bool = false
     var onCopy: () -> Void
     @Environment(\.flightDeckTheme) private var theme
+    @Environment(\.guardMotion) private var motion
     @GuardViewState private var copied = false
+    @GuardViewState private var checkDrawn = false
     @GuardViewState private var hovered = false
+    @GuardViewState private var copyTask: Task<Void, Never>? = nil
 
     var body: some View {
         let iconColor: Color = (copied || hovered) ? theme.accent : Color.secondary.opacity(0.65)
@@ -2384,17 +3169,26 @@ struct CopyableIPBadge: View {
         let strokeCol: Color = editorialHero
             ? (copied ? theme.accent.opacity(0.36) : Color.clear)
             : (copied ? theme.accent.opacity(0.38) : Color.primary.opacity(hovered ? 0.14 : 0.08))
-        let radius: CGFloat = editorialHero ? 12 : 9
 
         Button {
             guard let ip, !ip.isEmpty else { return }
+            GuardHaptics.confirm()
+            GuardSoundEngine.copyConfirm()
             onCopy()
-            withAnimation(GuardTokens.snappy) { copied = true }
-            Task {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                withAnimation(GuardTokens.snappy) { copied = false }
+            copyTask?.cancel()
+            checkDrawn = false
+            withAnimation(motion ? GuardTokens.snappy : nil) { copied = true }
+            withAnimation(motion ? .easeOut(duration: 0.36).delay(0.05) : nil) { checkDrawn = true }
+            copyTask = Task {
+                try? await Task.sleep(nanoseconds: 1_550_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(motion ? GuardTokens.snappy : nil) {
+                    copied = false
+                    checkDrawn = false
+                }
             }
         } label: {
+            let iconDim: CGFloat = editorialHero ? 14 : (compact ? 11 : 12)
             HStack(spacing: editorialHero ? 9 : 7) {
                 Text(ip ?? "未确认")
                     .font(
@@ -2405,17 +3199,26 @@ struct CopyableIPBadge: View {
                     .tracking(editorialHero ? -0.8 : 0)
                     .foregroundStyle(ip != nil ? .primary : .secondary)
                 if ip != nil {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: editorialHero ? 13 : (compact ? 10 : 11), weight: .semibold))
-                        .foregroundStyle(iconColor)
-                        .contentTransition(.symbolEffect(.replace))
+                    ZStack {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: editorialHero ? 13 : (compact ? 10 : 11), weight: .semibold))
+                            .foregroundStyle(iconColor)
+                            .opacity(copied ? 0 : 1)
+                            .scaleEffect(copied ? 0.65 : 1.0)
+                            .blur(radius: copied ? 2.5 : 0)
+                        AnimatedCheckGlyph(drawn: checkDrawn)
+                            .stroke(theme.accent, style: StrokeStyle(lineWidth: editorialHero ? 2.2 : 1.9, lineCap: .round, lineJoin: .round))
+                            .frame(width: iconDim, height: iconDim)
+                            .opacity(copied ? 1 : 0)
+                    }
+                    .frame(width: iconDim + 2, height: iconDim + 2)
                 }
             }
-            .padding(.horizontal, editorialHero ? 12 : (compact ? 8 : 10))
+            .padding(.horizontal, editorialHero ? 14 : (compact ? 9.5 : 12))
             .padding(.vertical, editorialHero ? 5 : (compact ? 4 : 5))
-            .background(bgFill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .background(bgFill, in: Capsule())
             .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                Capsule()
                     .strokeBorder(strokeCol, lineWidth: 0.75)
             )
         }
@@ -2687,39 +3490,48 @@ struct InteractivePulseChart: View {
     var body: some View {
         GuardCard(padding: 12) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+                ZStack {
                     if let hovered = hoveredItem {
-                        let dotCol: Color = hovered.isFailure ? Color.orange : (hovered.isPass ? theme.accent : Color.white.opacity(0.55))
-                        Circle()
-                            .fill(dotCol)
-                            .frame(width: 5.5, height: 5.5)
-                        Text(hovered.title)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.95))
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(hovered.timeText)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            let dotCol: Color = hovered.isFailure ? Color.orange : (hovered.isPass ? theme.accent : Color.white.opacity(0.55))
+                            Circle()
+                                .fill(dotCol)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(hovered.title)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.95))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(hovered.timeText)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        .id("item-\(hovered.id)")
+                        .transition(.opacity)
                     } else {
-                        Text("近期状态")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("近 \(totalCount) 条")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
+                        HStack(spacing: 6) {
+                            Text("近期状态")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("近 \(totalCount) 条")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(.tertiary)
+                        }
+                        .id("idle")
+                        .transition(.opacity)
                     }
                 }
-                .animation(motion ? GuardTokens.tap : nil, value: hoveredIndex)
+                .frame(height: 15)
+                .animation(motion ? .easeOut(duration: 0.16) : nil, value: hoveredItem?.id ?? -1)
 
                 HStack(alignment: .bottom, spacing: 3) {
                     ForEach(items) { item in
                         barView(item)
                     }
                 }
-                .frame(height: 36, alignment: .bottom)
+                .frame(height: 24, alignment: .bottom)
             }
         }
         .onAppear { appeared = true }
@@ -2735,12 +3547,11 @@ struct StaggeredRevealModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .opacity(shown ? 1 : 0)
-            .offset(y: shown ? 0 : 8)
-            .blur(radius: shown ? 0 : 2.2)
+            .offset(y: shown ? 0 : 6)
             .onAppear {
                 guard motion else { shown = true; return }
-                let delay = min(0.28, Double(index) * 0.024)
-                withAnimation(GuardTokens.snappy.delay(delay)) {
+                let delay = min(0.20, Double(index) * 0.018)
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.84).delay(delay)) {
                     shown = true
                 }
             }
@@ -2810,16 +3621,23 @@ struct BoardingPassBorderSweep: View {
 struct AirportCardButtonStyle: ButtonStyle {
     @GuardViewState private var hovered = false
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         configuration.label
             .background(
-                Color.white.opacity(configuration.isPressed ? 0.08 : (hovered ? 0.05 : 0)),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                Color.white.opacity(configuration.isPressed ? 0.09 : (hovered ? 0.055 : 0)),
+                in: shape
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.white.opacity(hovered ? 0.11 : 0), lineWidth: 0.7)
+                shape.strokeBorder(Color.white.opacity(hovered ? 0.16 : 0), lineWidth: 0.75)
             )
-            .pressFeedback(configuration.isPressed)
+            .liquidJelly(
+                in: shape,
+                isPressed: configuration.isPressed,
+                enabled: true,
+                tint: .white,
+                glowIntensity: 0.32,
+                wobbleScale: 0.68
+            )
             .animation(GuardTokens.tap, value: hovered)
             .onHover { hovered = $0 }
     }
@@ -2952,66 +3770,53 @@ struct AvionicsFMAStrip: View {
 
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
+    @Environment(\.guardWindowVisible) private var windowVisible
     @Namespace private var fmaNS
     @GuardViewState private var hoveredSlot: Int? = nil
+    @GuardViewState private var barHovered = false
     @GuardViewState private var flashing = false
-    @GuardViewState private var ledDim = false
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
+            // True `GlassButtonGroup`: ONE unified full-Capsule clear neutral glass lens that swells softly on hover!
             HStack(spacing: 0) {
                 fmaButton(index: 0, action: onModeTap, help: "点击启用保护或立即复检") {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(modeColor)
-                            .frame(width: 6, height: 6)
-                            .scaleEffect(isPulsing && ledDim && motion ? 0.84 : 1.0)
-                            .opacity(isPulsing && ledDim && motion ? 0.55 : 1.0)
-                            .shadow(color: modeColor.opacity(0.85), radius: 4)
-                            .onChange(of: isPulsing && motion, initial: true) { _, shouldPulse in
-                                if shouldPulse {
-                                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
-                                        ledDim = true
-                                    }
-                                } else {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        ledDim = false
-                                    }
-                                }
-                            }
-                        Text(modeText)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(isEmergency ? Color(red: 1.0, green: 0.74, blue: 0.76) : .white.opacity(0.94))
-                            .contentTransition(motion ? .interpolate : .identity)
+                    HStack(spacing: 5.5) {
+                        PulsingStatusDot(
+                            color: modeColor,
+                            isPulsing: isPulsing && motion && windowVisible,
+                            diameter: 6.5
+                        )
+                        .frame(width: 6.5, height: 6.5)
+                        LiquidGlassSwapText(
+                            modeText,
+                            font: .system(size: 10.5, weight: .semibold),
+                            color: isEmergency ? Color(red: 1.0, green: 0.74, blue: 0.76) : .white.opacity(0.95)
+                        )
                     }
-                    .padding(.horizontal, 8.5)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            .fill(flashing ? Color.white.opacity(0.18) : (isEmergency ? theme.danger.opacity(0.16) : modeColor.opacity(0.08)))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            .strokeBorder(
-                                flashing ? Color.white.opacity(0.95) : (isEmergency ? theme.danger.opacity(0.65) : modeColor.opacity(0.34)),
-                                lineWidth: flashing ? 1.2 : 0.8
-                            )
-                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background {
+                        if flashing {
+                            Capsule()
+                                .fill(Color.white.opacity(0.22))
+                        }
+                    }
                 }
 
-                Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1, height: 12)
+                Rectangle().fill(Color.white.opacity(0.11)).frame(width: 0.75, height: 12)
 
                 fmaButton(index: 1, action: onEcamTap, help: "查看防护健康自检") {
-                    Text(ecamText)
-                        .font(.system(size: 10, weight: .semibold))
-                        .monospacedDigit()
-                        .rollingNumber(ecamText, motion: motion)
-                        .foregroundStyle(ecamAlert ? theme.danger : .white.opacity(hoveredSlot == 1 ? 0.96 : 0.68))
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 5)
+                    LiquidRollingNumber(
+                        text: ecamText,
+                        font: .system(size: 10.5, weight: .semibold),
+                        color: ecamAlert ? theme.danger : .white.opacity(hoveredSlot == 1 ? 0.98 : 0.76)
+                    )
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 5.5)
                 }
 
-                Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1, height: 12)
+                Rectangle().fill(Color.white.opacity(0.11)).frame(width: 0.75, height: 12)
 
                 fmaButton(index: 2, action: onFdrTap, help: "查看活动与故障记录") {
                     HStack(spacing: 4) {
@@ -3019,31 +3824,78 @@ struct AvionicsFMAStrip: View {
                             Circle().fill(Color.orange).frame(width: 4.5, height: 4.5)
                         }
                         Text("记录")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white.opacity(hoveredSlot == 2 ? 0.96 : 0.68))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(hoveredSlot == 2 ? 0.98 : 0.74))
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 5.5)
                 }
             }
-            .padding(2)
-            .background(Color(red: 0.035, green: 0.045, blue: 0.072).opacity(0.76), in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9.5, style: .continuous).strokeBorder(Color.white.opacity(0.13), lineWidth: 0.8))
-            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+            .padding(2.5)
+            .background {
+                if !LiquidGlassMetalCore.shared.isAvailable {
+                    Capsule()
+                        .fill(Color.white.opacity(0.08))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
+                }
+            }
+            .contentShape(Capsule())
+            .scaleEffect(
+                x: barHovered && motion ? 1.012 : 1.0,
+                y: barHovered && motion ? 1.022 : 1.0
+            )
+            .animation(motion ? .spring(response: 0.34, dampingFraction: 0.56) : nil, value: barHovered)
+            .onHover { barHovered = $0 }
 
+            // Matching pure circular crystal settings orb (`Circle()`) — shares GPU Metal `COHESION` smin liquid bridge with FMA bar!
             Button {
+                GuardHaptics.tap()
+                GuardSoundEngine.tick()
                 onSettingsTap()
             } label: {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(hoveredSlot == 3 ? 0.96 : 0.64))
-                    .frame(width: 26, height: 26)
-                    .background(Color(red: 0.035, green: 0.045, blue: 0.072).opacity(0.76), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(Color.white.opacity(hoveredSlot == 3 ? 0.24 : 0.13), lineWidth: 0.8))
+                    .foregroundStyle(.white.opacity(hoveredSlot == 3 ? 0.98 : 0.78))
+                    .frame(width: 28, height: 28)
+                    .background {
+                        if !LiquidGlassMetalCore.shared.isAvailable {
+                            Circle()
+                                .fill(Color.white.opacity(0.08))
+                                .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
+                        }
+                    }
+                    .contentShape(Circle())
+                    .scaleEffect(hoveredSlot == 3 && motion ? 1.04 : 1.0)
+                    .animation(motion ? .spring(response: 0.30, dampingFraction: 0.52) : nil, value: hoveredSlot == 3)
             }
             .buttonStyle(.plain)
             .onHover { hoveredSlot = $0 ? 3 : (hoveredSlot == 3 ? nil : hoveredSlot) }
             .help("偏好设置 (⌘,)")
+        }
+        .background {
+            if LiquidGlassMetalCore.shared.isAvailable {
+                let slotNormX: CGFloat? = {
+                    switch hoveredSlot {
+                    case 0: return 0.16
+                    case 1: return 0.48
+                    case 2: return 0.72
+                    case 3: return 0.94
+                    default: return nil
+                    }
+                }()
+                LiquidGlassCohesionBarBackdrop(
+                    orbDiameter: 28,
+                    gap: 6,
+                    cohesionActive: barHovered || hoveredSlot == 3,
+                    glowTrigger: modeFlashTrigger,
+                    activeNormX: slotNormX,
+                    accent: theme.accent,
+                    surface: theme.night,
+                    reducedMotion: !motion
+                )
+                .padding(-10)
+                .allowsHitTesting(false)
+            }
         }
         .onChange(of: modeFlashTrigger) { _, _ in
             guard motion else { return }
@@ -3064,12 +3916,21 @@ struct AvionicsFMAStrip: View {
             label()
                 .background {
                     if hoveredSlot == index {
-                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            .fill(Color.white.opacity(0.11))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.22), Color.white.opacity(0.10)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .overlay(
+                                LiquidFresnelRim(shape: Capsule(), tint: .white, intensity: 0.72, chromatic: false, lineWidth: 0.65)
+                            )
                             .matchedGeometryEffect(id: "fmaHover", in: fmaNS)
                     }
                 }
-                .contentShape(Rectangle())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .onHover { inside in
@@ -3309,17 +4170,21 @@ struct FlightAnimationLayer: NSViewRepresentable {
 struct IsolatedLayer<Content: View>: NSViewRepresentable {
     let content: Content
 
-    final class PassThroughHostingView: NSHostingView<Content> {
+    final class PassThroughHostingView: NSHostingView<AnyView> {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
     func makeNSView(context: Context) -> PassThroughHostingView {
-        let view = PassThroughHostingView(rootView: content)
+        let view = PassThroughHostingView(rootView: AnyView(content.ignoresSafeArea()))
         view.sizingOptions = []
+        view.safeAreaRegions = []
         return view
     }
 
-    func updateNSView(_ view: PassThroughHostingView, context: Context) { view.rootView = content }
+    func updateNSView(_ view: PassThroughHostingView, context: Context) {
+        view.rootView = AnyView(content.ignoresSafeArea())
+        view.safeAreaRegions = []
+    }
 }
 
 /// The globe redraws only when what it shows changes. The status arrives every second with fresh timestamps,
@@ -3354,6 +4219,7 @@ struct FlightDeckRadarCanvas: View {
 
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
+    @Environment(\.guardWindowVisible) private var windowVisible
     @GuardViewState private var cam = GlobeCameraState()
     @GuardViewState private var mapModeMorphing = false
     @GuardViewState private var animating = true
@@ -3377,14 +4243,14 @@ struct FlightDeckRadarCanvas: View {
     /// so the globe never freezes half-way and resumes later.
     static let settleAfterDrag: Double = 1.8 + returnDuration + 0.4
 
-    /// Frames are drawn only while something changes; a steady globe is a still image.
-    private var drawsFrames: Bool { dragging || (motion && (animating || isStarting)) }
-    /// The light layer also runs while the pointer is on the globe (respects Reduce Motion).
+    /// Frames are drawn only while something changes and the window is actually visible; an occluded or steady globe is a still image.
+    private var drawsFrames: Bool { windowVisible && (dragging || (motion && (animating || isStarting))) }
+    /// The light layer also runs while the pointer is on the globe (respects Reduce Motion & window occlusion).
     /// A cruise flight needs no frames here: Core Animation flies it (see FlightAnimationLayer).
-    private var lightLayerFrames: Bool { drawsFrames || (motion && hoveringGlobe) }
-    /// While protection is on and this window is in front (app active), the plane keeps flying the route.
-    /// In the background, with the window closed or with Reduce Motion, it is parked and nothing runs.
-    private var cruiseActive: Bool { motion && isGuarded && controlActive != .inactive }
+    private var lightLayerFrames: Bool { windowVisible && (drawsFrames || (motion && hoveringGlobe)) }
+    /// While protection is on and this window is visible in front (app active), the plane keeps flying the route.
+    /// In the background, occluded on another Space, minimized, or with Reduce Motion, it is parked and nothing runs.
+    private var cruiseActive: Bool { windowVisible && motion && isGuarded && controlActive != .inactive }
 
     /// Tapping a pin: the camera flies there, a ring opens around it, then the view settles back.
     private func flyTo(_ point: (lon: Double, lat: Double), id: String) {
@@ -3617,6 +4483,13 @@ struct FlightDeckRadarCanvas: View {
                 cam.l1 = 0; cam.l2 = 0
             }
         }
+        .onChange(of: windowVisible) { _, vis in
+            if !vis {
+                hoveringGlobe = false
+                cam.hoverPoint = nil
+                cam.lastHoverBeacon = nil
+            }
+        }
         .onChange(of: phase) { _, newPhase in
             wake()
             if newPhase == "GUARDED" && cam.lastPhase != "GUARDED" {
@@ -3808,21 +4681,9 @@ struct FlightDeckRadarCanvas: View {
     }
 
     private func drawStageVignette(ctx: inout GraphicsContext, size: CGSize) {
-        let rect = CGRect(origin: .zero, size: size)
-        ctx.fill(
-            Path(rect),
-            with: .linearGradient(
-                Gradient(stops: [
-                    .init(color: theme.night.opacity(0.48), location: 0.0),
-                    .init(color: .clear, location: 0.16),
-                    .init(color: .clear, location: 0.72),
-                    .init(color: theme.night.opacity(0.92), location: 0.94),
-                    .init(color: theme.night, location: 1.0),
-                ]),
-                startPoint: .zero,
-                endPoint: CGPoint(x: 0, y: size.height)
-            )
-        )
+        // Keep stage backdrop completely transparent to Layer 0's continuous LiquidAtmosphereBackdrop
+        // so there is NEVER a horizontal seam under the macOS traffic lights or beside the Boarding Pass.
+        let _ = (ctx, size)
     }
 
     private func drawOrbitalGlobe(ctx: inout GraphicsContext, size: CGSize, now: TimeInterval) {
@@ -4041,7 +4902,7 @@ struct FlightDeckRadarCanvas: View {
     /// The current flight for Core Animation, or nil when there is none or the camera is moving.
     private func flightPlan(size: CGSize, epoch: TimeInterval) -> FlightAnimationLayer.Plan? {
         let now = Date.timeIntervalSinceReferenceDate
-        guard motion, isGuarded, !drawsFrames, size.width > 0, epoch == cam.flightStart,
+        guard windowVisible, motion, isGuarded, !drawsFrames, size.width > 0, epoch == cam.flightStart,
               now - epoch < Self.flightDuration + Self.wakeFade else { return nil }
         let holdFactor = max(0.0, min(1.0, Double(holdReleaseProgress)))
         guard holdFactor < 0.05, cam.l1 >= 0.6, cam.l2 >= 0.95 else { return nil }
@@ -4217,7 +5078,19 @@ struct FlightDeckRadarCanvas: View {
 
     private func drawVectorMap(ctx: inout GraphicsContext, size: CGSize, now: TimeInterval) {
         let actCol = activeColor()
-        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(theme.ocean))
+        ctx.fill(
+            Path(CGRect(origin: .zero, size: size)),
+            with: .linearGradient(
+                Gradient(stops: [
+                    .init(color: theme.ocean.opacity(0.55), location: 0.0),
+                    .init(color: theme.ocean.opacity(0.75), location: 0.45),
+                    .init(color: theme.ocean.opacity(0.42), location: 0.84),
+                    .init(color: .clear, location: 1.0),
+                ]),
+                startPoint: .zero,
+                endPoint: CGPoint(x: 0, y: size.height)
+            )
+        )
 
         // Subtle graticules (starting cleanly below top FMA bar!)
         for y in stride(from: 74.0, through: Double(size.height - 46), by: 56.0) {
@@ -4441,11 +5314,7 @@ struct FlightDeckRadarCanvas: View {
         let centerX = Double(size.width) * 0.5
 
         if mapMode == "vector" {
-            // Flat world map spans all longitudes at once; draw a clean horizon rule instead of a mismatched local heading tape.
-            var horizon = Path()
-            horizon.move(to: CGPoint(x: 16, y: baseY + 3))
-            horizon.addLine(to: CGPoint(x: Double(size.width) - 16, y: baseY + 3))
-            ctx.stroke(horizon, with: .color(.white.opacity(0.08)), lineWidth: 0.6)
+            // Flat world map melts smoothly into the boarding pass without a stray horizontal seam line.
         } else {
             let headingDeg = ((cam.camLon.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
             let pxPerDeg = 2.4
@@ -4504,9 +5373,11 @@ struct FlightDeckRadarCanvas: View {
     private func drawPinsAndATC(ctx: inout GraphicsContext, size: CGSize, route: RouteLegs, now: TimeInterval, accent: Color, hoverLayer: Bool) {
         let ptMac = route.mac
         let offscreen = CGPoint(x: -9999, y: -9999)
-        cam.lastMacPt = CGPoint(x: ptMac.x, y: ptMac.y)
-        cam.lastHop1Pt = route.pt1.map { CGPoint(x: $0.x, y: $0.y) } ?? offscreen
-        cam.lastHop2Pt = route.pt2.map { CGPoint(x: $0.x, y: $0.y) } ?? offscreen
+        if !hoverLayer {
+            cam.lastMacPt = CGPoint(x: ptMac.x, y: ptMac.y)
+            cam.lastHop1Pt = route.pt1.map { CGPoint(x: $0.x, y: $0.y) } ?? offscreen
+            cam.lastHop2Pt = route.pt2.map { CGPoint(x: $0.x, y: $0.y) } ?? offscreen
+        }
 
         // Ring opening around a pin the user tapped.
         let focusElapsed = now - cam.focusStart
@@ -4676,8 +5547,11 @@ struct FlightDeckIPRow: View {
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
     @GuardViewState private var copied = false
+    @GuardViewState private var checkDrawn = false
+    @GuardViewState private var pulseRing = false
+    @GuardViewState private var sheenProgress: CGFloat = -0.6
     @GuardViewState private var hovered = false
-    @GuardViewState private var copyCount = 0
+    @GuardViewState private var copyTask: Task<Void, Never>? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -4705,25 +5579,42 @@ struct FlightDeckIPRow: View {
                 GuardHaptics.confirm()
                 GuardSoundEngine.copyConfirm()
                 onCopy()
-                withAnimation(motion ? GuardTokens.snappy : nil) { copied = true }
-                if !privacyMode { copyCount += 1 }
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_550_000_000)
-                    withAnimation(motion ? GuardTokens.snappy : nil) { copied = false }
+                copyTask?.cancel()
+                checkDrawn = false
+                pulseRing = false
+                sheenProgress = -0.55
+                withAnimation(motion ? .spring(response: 0.28, dampingFraction: 0.68) : nil) {
+                    copied = true
+                }
+                if motion {
+                    withAnimation(.easeOut(duration: 0.38).delay(0.04)) { checkDrawn = true }
+                    withAnimation(.easeOut(duration: 0.48)) { pulseRing = true }
+                    withAnimation(.easeOut(duration: 0.56)) { sheenProgress = 1.55 }
+                } else {
+                    checkDrawn = true
+                }
+                copyTask = Task {
+                    try? await Task.sleep(nanoseconds: 1_650_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(motion ? GuardTokens.snappy : nil) {
+                        copied = false
+                        checkDrawn = false
+                        pulseRing = false
+                    }
                 }
             } label: {
+                let rowShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
                 HStack(spacing: 6) {
                     if let ip {
-                        // Flap-board digits: privacy flips them all to • at once (nothing lingers); turning it
-                        // off reveals them one by one; a copy re-flips the address as confirmation.
-                        SolariFlapCode(
-                            code: privacyMode ? String(ip.map { $0 == "." ? "." : "•" }) : ip,
-                            fontSize: 14.5,
-                            weight: .semibold,
-                            replay: copyCount,
-                            parallel: privacyMode
-                        )
-                        .opacity(privacyMode ? 0.7 : 1)
+                        // Strict fixed-size monospaced digits: 0.0pt shrink & 0.0pt shift on copy!
+                        let shown = privacyMode ? String(ip.map { $0 == "." ? "." : "•" }) : ip
+                        Text(shown)
+                            .font(.system(size: 14.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(copied ? theme.accent.opacity(0.98) : .white.opacity(privacyMode ? 0.72 : 0.96))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .contentTransition(motion ? .opacity : .identity)
                     } else {
                         Text("未确认")
                             .font(.system(size: 14.5, weight: .semibold, design: .monospaced))
@@ -4731,15 +5622,51 @@ struct FlightDeckIPRow: View {
                     }
 
                     if ip != nil {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(copied ? theme.accent : .white.opacity(hovered ? 0.85 : 0.36))
-                            .contentTransition(motion ? .symbolEffect(.replace) : .identity)
+                        ZStack {
+                            // Expanding emerald halo pulse around self-drawing checkmark
+                            Circle()
+                                .strokeBorder(theme.accent.opacity(pulseRing ? 0.0 : (copied ? 0.78 : 0.0)), lineWidth: 1.5)
+                                .frame(width: 15, height: 15)
+                                .scaleEffect(pulseRing ? 1.85 : 0.68)
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(hovered ? 0.88 : 0.38))
+                                .opacity(copied ? 0 : 1)
+                                .scaleEffect(copied ? 0.62 : 1.0)
+                                .blur(radius: copied ? 2.5 : 0)
+                            AnimatedCheckGlyph(drawn: checkDrawn)
+                                .stroke(theme.accent, style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                                .frame(width: 12, height: 12)
+                                .shadow(color: theme.accent.opacity(0.65), radius: 3.5)
+                                .opacity(copied ? 1 : 0)
+                        }
+                        .frame(width: 16, height: 16)
                     }
                 }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
-                .background(hovered ? Color.white.opacity(0.05) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2.5)
+                .background {
+                    ZStack {
+                        rowShape.fill(copied ? theme.accent.opacity(0.14) : (hovered ? Color.white.opacity(0.06) : .clear))
+                        // Luminous optical sheen sweep racing across IP digits on copy!
+                        if motion && copied && sheenProgress > -0.5 && sheenProgress < 1.5 {
+                            GeometryReader { g in
+                                LinearGradient(
+                                    colors: [.clear, Color.white.opacity(0.32), theme.accent.opacity(0.42), .clear],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: g.size.width * 0.45)
+                                .offset(x: g.size.width * sheenProgress - g.size.width * 0.22)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .clipShape(rowShape)
+                }
+                .overlay(
+                    rowShape.strokeBorder(copied ? theme.accent.opacity(0.36) : .clear, lineWidth: 0.75)
+                )
             }
             .buttonStyle(.plain)
             .disabled(ip == nil)
@@ -4762,42 +5689,53 @@ struct CockpitAwakeKey: View {
 
     var body: some View {
         let lit = isOn && isGuarded
-        let ledColor: Color = lit ? theme.accent : (isOn ? Color.white.opacity(0.76) : .clear)
-        let topGrad: Color = lit ? theme.accent.opacity(0.16) : (isOn ? Color.white.opacity(0.10) : Color.white.opacity(hovered ? 0.09 : 0.055))
-        let botGrad: Color = lit ? theme.accent.opacity(0.06) : Color.white.opacity(0.025)
-        let borderCol: Color = lit ? theme.accent.opacity(0.44) : (isOn ? Color.white.opacity(0.24) : Color.white.opacity(hovered ? 0.22 : 0.11))
+        let ledColor: Color = lit ? theme.accent : (isOn ? Color.white.opacity(0.86) : .clear)
+        let baseAlpha: Double = isOn ? (hovered ? 0.14 : 0.11) : (hovered ? 0.10 : 0.065)
 
         Button {
             GuardHaptics.levelChange()
             GuardSoundEngine.toggle(on: !isOn)
             action()
         } label: {
-            HStack(spacing: 6) {
-                // Sun when the Mac stays awake, moon when it may sleep: the glyph turns over as it switches.
+            HStack(spacing: 5.5) {
                 Image(systemName: isOn ? "sun.max.fill" : "moon.fill")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isOn ? ledColor : .white.opacity(0.45))
-                    .shadow(color: lit ? theme.accent.opacity(0.95) : .clear, radius: 5)
+                    .foregroundStyle(isOn ? ledColor : .white.opacity(0.46))
+                    .shadow(color: lit ? theme.accent.opacity(0.90) : .clear, radius: 5)
                     .contentTransition(motion ? .symbolEffect(.replace) : .identity)
                     .rotationEffect(.degrees(isOn && motion ? 360 : 0))
                     .animation(motion ? GuardTokens.smooth : nil, value: isOn)
                 Text("防休眠")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isOn ? .white.opacity(lit ? 0.96 : 0.84) : .white.opacity(hovered ? 0.88 : 0.56))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isOn ? .white.opacity(0.95) : .white.opacity(hovered ? 0.88 : 0.60))
             }
-            .padding(.horizontal, 9.5)
+            .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .background(
-                LinearGradient(colors: [topGrad, botGrad], startPoint: .top, endPoint: .bottom),
-                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-            )
+            .background {
+                ZStack {
+                    Capsule().fill(Color.white.opacity(baseAlpha))
+                    Capsule().fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(hovered ? 0.18 : 0.10), .clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+                }
+                .clipShape(Capsule())
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                    .strokeBorder(borderCol, lineWidth: 0.85)
+                LiquidFresnelRim(
+                    shape: Capsule(),
+                    tint: .white,
+                    intensity: isOn ? 1.0 : (hovered ? 0.90 : 0.64),
+                    chromatic: false,
+                    lineWidth: 0.85
+                )
             )
-            .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+            .shadow(color: .black.opacity(0.28), radius: 5, y: 2)
         }
-        .buttonStyle(CockpitKeyPressStyle())
+        .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, glowIntensity: 0.16, wobbleScale: 1.0))
         .disabled(disabled)
         .opacity(disabled ? 0.48 : 1)
         .animation(motion ? GuardTokens.snappy : nil, value: isOn)
@@ -4806,11 +5744,42 @@ struct CockpitAwakeKey: View {
     }
 }
 
-struct CockpitKeyPressStyle: ButtonStyle {
+struct LiquidJellyButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = 10
+    var tint: Color = .white
+    var glowIntensity: Double = 0.20
+    var wobbleScale: CGFloat = 1.0
+    var pullEnabled: Bool = false
+    @Environment(\.isEnabled) private var enabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .offset(y: configuration.isPressed ? 1 : 0)
-            .pressFeedback(configuration.isPressed)
+            .liquidJelly(
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                isPressed: configuration.isPressed,
+                enabled: enabled,
+                tint: tint,
+                glowIntensity: glowIntensity,
+                wobbleScale: wobbleScale,
+                pullEnabled: pullEnabled
+            )
+    }
+}
+
+struct CockpitKeyPressStyle: ButtonStyle {
+    var pullEnabled: Bool = true
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .liquidJelly(
+                in: Capsule(),
+                isPressed: configuration.isPressed,
+                enabled: enabled,
+                tint: .white,
+                glowIntensity: 0.38,
+                wobbleScale: 0.85,
+                pullEnabled: pullEnabled
+            )
     }
 }
 
@@ -4830,6 +5799,8 @@ struct FlightDeckMasterSwitch: View {
     var onReleaseProgress: ((CGFloat) -> Void)? = nil
     /// A pause request is in flight.
     var pausing = false
+    /// Arming just succeeded: hold merged ActionButton in Act 3 `.success` (self-drawing check + pulse stretch!) before revealing SlideToPause.
+    var finishingSuccess = false
 
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
@@ -4862,6 +5833,60 @@ struct FlightDeckMasterSwitch: View {
                     }
                     .buttonStyle(CockpitKeyPressStyle())
                     .accessibilityLabel("重新连接本机后台")
+                } else if (isStarting || finishingSuccess || isPausedOrLocked) && LiquidGlassMetalCore.shared.isAvailable {
+                    // Real Metal SDF metaball GlassActionButton (full 4-act lifecycle):
+                    // Idle = `[ 检查并启用 ]  ( → )`; Pending = `[ 正在检查线路与隔离…  ◌ ]`; Success = `[ 保护已生效  ✓ ]` + self-drawing check + pulse swell!
+                    let enabled = canArm && !busy
+                    let actionPhase: LiquidActionButtonPhase = finishingSuccess ? .success : (isStarting ? .pending : (enabled ? .idle : .disabled))
+                    let topCol = theme.ctaGradient.first ?? .white
+                    let botCol = theme.ctaGradient.last ?? topCol
+                    LiquidGlassActionButton(
+                        title: startTitle,
+                        pendingTitle: "正在检查线路与隔离…",
+                        successTitle: "保护已生效",
+                        phase: actionPhase,
+                        gradientTop: topCol,
+                        gradientBottom: botCol,
+                        textColor: theme.ctaText,
+                        accent: theme.accent,
+                        surface: theme.passBottom,
+                        reducedMotion: !motion,
+                        onAction: {
+                            GuardHaptics.confirm()
+                            GuardSoundEngine.tick()
+                            onArm()
+                        },
+                        onRejectedTap: {
+                            GuardHaptics.reject()
+                            GuardSoundEngine.reject()
+                            if motion { shakeTrigger += 1 }
+                        }
+                    )
+                    .padding(.horizontal, -LiquidGlassActionButton.padX)
+                    .padding(.vertical, -LiquidGlassActionButton.padY)
+                    .frame(height: 46)
+                    .transition(.scale(scale: 0.96).combined(with: .opacity))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(isStarting ? "正在检查线路与隔离…" : startTitle)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction {
+                        if actionPhase == .idle {
+                            GuardHaptics.confirm()
+                            GuardSoundEngine.tick()
+                            onArm()
+                        }
+                    }
+                    .keyframeAnimator(initialValue: 0.0, trigger: shakeTrigger) { content, x in
+                        content.offset(x: x)
+                    } keyframes: { _ in
+                        KeyframeTrack {
+                            CubicKeyframe(-7, duration: 0.06)
+                            CubicKeyframe(6, duration: 0.07)
+                            CubicKeyframe(-4, duration: 0.07)
+                            CubicKeyframe(2, duration: 0.06)
+                            CubicKeyframe(0, duration: 0.06)
+                        }
+                    }
                 } else if isStarting {
                     // Atomic fail-closed startup verification (daemon executes arm() transactionally); show clean live status without a false cancel affordance.
                     buttonBody(
@@ -4929,11 +5954,11 @@ struct FlightDeckMasterSwitch: View {
                         onPause()
                     } label: {
                         buttonBody(
-                            fill: AnyShapeStyle(isEmergency ? theme.danger.opacity(0.22) : Color.white.opacity(0.075)),
-                            stroke: isEmergency ? theme.danger.opacity(0.55) : Color.white.opacity(0.14),
+                            fill: AnyShapeStyle(Color.white.opacity(isEmergency ? 0.085 : 0.075)),
+                            stroke: Color.white.opacity(isEmergency ? 0.22 : 0.14),
                             textColor: isEmergency ? Color(red: 1.0, green: 0.84, blue: 0.86) : .white.opacity(0.90),
                             title: title,
-                            shadowColor: .clear,
+                            shadowColor: isEmergency ? theme.danger.opacity(0.18) : .clear,
                             showSpinner: isStarting
                         )
                     }
@@ -4960,15 +5985,29 @@ struct FlightDeckMasterSwitch: View {
     }
 
     private func buttonBody(fill: AnyShapeStyle, stroke: Color, textColor: Color, title: String, shadowColor: Color, shadowRadius: CGFloat = 14, magneticX: CGFloat? = nil, showSpinner: Bool = false) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        let shape = Capsule()
         return ZStack {
             shape.fill(fill)
+            // Curved liquid-glass upper specular dome
+            shape.fill(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(hovered ? 0.30 : 0.20),
+                        Color.white.opacity(0.03),
+                        .clear,
+                    ],
+                    startPoint: .top,
+                    endPoint: .center
+                )
+            )
+            .clipShape(shape)
+            .allowsHitTesting(false)
             if let mx = magneticX {
                 RadialGradient(
-                    colors: [Color.white.opacity(0.28), .clear],
+                    colors: [Color.white.opacity(0.32), .clear],
                     center: UnitPoint(x: mx / 360.0, y: 0),
                     startRadius: 2,
-                    endRadius: 95
+                    endRadius: 105
                 )
                 .clipShape(shape)
                 .allowsHitTesting(false)
@@ -4976,7 +6015,7 @@ struct FlightDeckMasterSwitch: View {
                 if motion {
                     GeometryReader { geo in
                         LinearGradient(
-                            colors: [.clear, Color.white.opacity(0.24), .clear],
+                            colors: [.clear, Color.white.opacity(0.28), .clear],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -4999,7 +6038,13 @@ struct FlightDeckMasterSwitch: View {
         }
         .frame(height: 46)
         .overlay(
-            shape.strokeBorder(stroke, lineWidth: 0.9)
+            LiquidFresnelRim(
+                shape: shape,
+                tint: .white,
+                intensity: hovered ? 1.16 : 0.90,
+                chromatic: false,
+                lineWidth: 0.95
+            )
         )
         .shadow(color: shadowColor, radius: shadowRadius, y: 4)
     }
@@ -5053,7 +6098,7 @@ struct VerifiedExitSealCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: GuardTokens.cardRadius, style: .continuous)
         HStack(spacing: 14) {
             medallionView
 
@@ -5139,17 +6184,17 @@ struct VerifiedExitSealCard: View {
                 .allowsHitTesting(false)
             }
         }
+        .clipShape(shape)
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [theme.accent.opacity(0.55), Color.white.opacity(0.14), theme.accent.opacity(0.22)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                lineWidth: 1.0
+            LiquidFresnelRim(
+                shape: shape,
+                tint: .white,
+                intensity: 0.92,
+                chromatic: false,
+                lineWidth: 0.92
             )
         )
-        .shadow(color: theme.accent.opacity(0.12), radius: 14, y: 4)
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
         .scaleEffect(locked ? 1.0 : 0.96)
         .opacity(locked ? 1.0 : 0.0)
         .onAppear {
@@ -5385,8 +6430,8 @@ private struct PassportHardwareCard: View {
                         }
                         .padding(.horizontal, 7.5)
                         .padding(.vertical, 4)
-                        .background(theme.accent.opacity(isH ? 0.22 : 0.11), in: Capsule())
-                        .overlay(Capsule().strokeBorder(theme.accent.opacity(isH ? 0.65 : 0.32), lineWidth: 0.75))
+                        .background(Color.white.opacity(isH ? 0.14 : 0.075), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(isH ? 0.34 : 0.16), lineWidth: 0.75))
                         .scaleEffect(isH ? 1.05 : 1.0)
                         .animation(motion ? GuardTokens.tactile : nil, value: isH)
                         .onHover { inside in
@@ -5448,20 +6493,15 @@ private struct PassportHardwareCard: View {
                     )
                 }
             }
-            .clipShape(shape)
         }
+        .clipShape(shape)
         .overlay(
-            shape.strokeBorder(
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(cardHovered ? 0.36 : 0.20),
-                        theme.accent.opacity(cardHovered ? 0.48 : 0.22),
-                        Color.white.opacity(0.08),
-                    ],
-                    startPoint: UnitPoint(x: hoverNorm.x, y: 0),
-                    endPoint: UnitPoint(x: 1 - hoverNorm.x, y: 1)
-                ),
-                lineWidth: 1.0
+            LiquidFresnelRim(
+                shape: shape,
+                tint: .white,
+                intensity: cardHovered ? 1.05 : 0.82,
+                chromatic: false,
+                lineWidth: 0.95
             )
         )
         .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
@@ -5493,12 +6533,13 @@ struct MiniFlightArcBanner: View {
     let emergency: Bool
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
+    @Environment(\.guardWindowVisible) private var windowVisible
     @GuardViewState private var visible = false
 
     var body: some View {
         let col: Color = emergency ? theme.danger : theme.accent
         let standbyArcCol = Color(red: 0.72, green: 0.84, blue: 0.98)
-        let live = motion && visible
+        let live = motion && visible && windowVisible
         VStack(spacing: 4) {
             TimelineView(.animation(minimumInterval: live ? (active ? (1.0 / 30.0) : (1.0 / 16.0)) : 2.0, paused: !live)) { tl in
                 let now = tl.date.timeIntervalSinceReferenceDate
@@ -5560,7 +6601,7 @@ struct MiniFlightArcBanner: View {
                     }
                 }
             }
-            .frame(width: 90, height: 20)
+            .frame(width: 72, height: 20)
         }
         .onAppear { visible = true }
         .onDisappear { visible = false }
@@ -5575,29 +6616,40 @@ struct MenuBarTileButtonStyle: ButtonStyle {
     @GuardViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
         configuration.label
             .background {
-                shape
-                    .fill(active ? tint.opacity(hovered ? 0.16 : 0.12) : Color.white.opacity(hovered ? 0.075 : 0.045))
-                    .overlay(
+                ZStack {
+                    shape.fill(Color.white.opacity(active ? (hovered ? 0.12 : 0.08) : (hovered ? 0.085 : 0.05)))
+                    shape.fill(
                         LinearGradient(
-                            colors: [Color.white.opacity(hovered ? 0.09 : 0.05), .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
+                            colors: [Color.white.opacity(hovered ? 0.12 : 0.065), Color.white.opacity(0.01), .clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         )
-                        .clipShape(shape)
                     )
+                }
             }
+            .clipShape(shape)
             .overlay(
-                shape.strokeBorder(
-                    active ? tint.opacity(hovered ? 0.56 : 0.40) : Color.white.opacity(hovered ? 0.20 : 0.10),
-                    lineWidth: active ? 0.95 : 0.75
+                LiquidFresnelRim(
+                    shape: shape,
+                    tint: .white,
+                    intensity: active ? (hovered ? 0.88 : 0.68) : (hovered ? 0.78 : 0.56),
+                    chromatic: false,
+                    lineWidth: 0.80
                 )
             )
-            .shadow(color: active ? tint.opacity(0.14) : .clear, radius: 8, y: 2)
+            .shadow(color: .black.opacity(0.22), radius: active ? 10 : 6, y: 3)
             .offset(y: hovered && !configuration.isPressed && motion ? -1.0 : 0)
-            .pressFeedback(configuration.isPressed)
+            .liquidJelly(
+                in: shape,
+                isPressed: configuration.isPressed,
+                enabled: true,
+                tint: .white,
+                glowIntensity: 0.42,
+                wobbleScale: 0.88
+            )
             .animation(motion ? GuardTokens.tap : nil, value: hovered)
             .onHover { hovered = $0 }
     }
@@ -5610,7 +6662,7 @@ struct MenuBarFooterPillStyle: ButtonStyle {
     @GuardViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = Capsule()
         let hoverBg: Color = destructive ? Color.red.opacity(0.16) : Color.white.opacity(0.09)
         configuration.label
             .foregroundStyle(
@@ -5659,9 +6711,10 @@ struct LiveSignalBarsGlyph: View {
     var animating: Bool? = nil
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
+    @Environment(\.guardWindowVisible) private var windowVisible
     @Environment(\.controlActiveState) private var controlActive
 
-    private var moving: Bool { motion && active && (animating ?? true) && controlActive != .inactive }
+    private var moving: Bool { windowVisible && motion && active && (animating ?? true) && controlActive != .inactive }
 
     private static let activeStaticHeights: [CGFloat] = [6.0, 11.0, 8.0, 10.0]
     private static let idleHeights: [CGFloat] = [3.5, 5.0, 4.0, 3.0]
@@ -5698,11 +6751,12 @@ struct MorphingShieldGlyph: View {
     var pulsing: Bool = false
     @Environment(\.flightDeckTheme) private var theme
     @Environment(\.guardMotion) private var motion
+    @Environment(\.guardWindowVisible) private var windowVisible
     @GuardViewState private var visible = false
 
     var body: some View {
         let col = emergency ? theme.danger : (guarded ? theme.accent : Color.white.opacity(0.45))
-        let livePulse = guarded && motion && pulsing && visible
+        let livePulse = windowVisible && guarded && motion && pulsing && visible
         ZStack {
             if livePulse {
                 TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !livePulse)) { tl in
@@ -5760,7 +6814,9 @@ struct TelemetryMatrixGrid: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 140_000_000)
             if hoverGen == token && !gridHovered {
-                hoveredID = nil
+                withAnimation(motion ? .easeOut(duration: 0.18) : nil) {
+                    hoveredID = nil
+                }
             }
         }
     }
@@ -5816,7 +6872,9 @@ struct TelemetryMatrixGrid: View {
             if inside {
                 hoverGen += 1
                 if hoveredID != cell.id { GuardHaptics.scrubDetent() }
-                hoveredID = cell.id
+                withAnimation(motion ? .easeOut(duration: 0.14) : nil) {
+                    hoveredID = cell.id
+                }
             } else if hoveredID == cell.id && !gridHovered {
                 scheduleClearHover()
             }
@@ -5825,10 +6883,11 @@ struct TelemetryMatrixGrid: View {
 
     var body: some View {
         let failedCount = cells.filter { $0.passed == false }.count
+        let passedCount = cells.filter { $0.passed == true }.count
         // One row per check group, in group order; each cell's sweep index runs across all rows.
         let groupIndices = Array(Set(cells.map(\.groupIndex))).sorted()
         let completionOrder = cells.sorted { ($0.checkedAt ?? .infinity) < ($1.checkedAt ?? .infinity) }.map(\.id)
-        let showFooter = hoveredCell != nil || isScanning
+        let footerKey: String = hoveredCell.map { "cell:\($0.id)" } ?? (isScanning ? "scan" : "rest:\(passedCount):\(failedCount)")
 
         GuardCard(padding: 12, accent: failedCount > 0 ? theme.danger : (isGuarded ? theme.accent : nil)) {
             VStack(alignment: .leading, spacing: 8) {
@@ -5873,10 +6932,11 @@ struct TelemetryMatrixGrid: View {
                     }
                 }
 
-                if showFooter {
-                    HStack(spacing: 6) {
-                        LiveSignalBarsGlyph(active: isGuarded || isScanning, emergency: failedCount > 0, animating: isScanning)
-                        if let hovered = hoveredCell {
+                // Fixed-height telemetry readout slot (18pt): zero card bounce, zero clipped text, smooth cross-fade!
+                ZStack(alignment: .leading) {
+                    if let hovered = hoveredCell {
+                        HStack(spacing: 6) {
+                            LiveSignalBarsGlyph(active: isGuarded || isScanning, emergency: hovered.passed == false, animating: isScanning)
                             Text("\(hovered.groupTitle) · \(hovered.label)")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.94))
@@ -5887,18 +6947,43 @@ struct TelemetryMatrixGrid: View {
                             Text(badgeText)
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(badgeColor)
-                        } else {
+                        }
+                        .id(footerKey)
+                        .transition(.opacity)
+                    } else if isScanning {
+                        HStack(spacing: 6) {
+                            LiveSignalBarsGlyph(active: true, emergency: failedCount > 0, animating: true)
                             Text("正在逐项检查…")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             Spacer(minLength: 4)
                         }
+                        .id(footerKey)
+                        .transition(.opacity)
+                    } else {
+                        HStack(spacing: 6) {
+                            LiveSignalBarsGlyph(active: isGuarded, emergency: failedCount > 0, animating: false)
+                                .opacity(0.75)
+                            Text(
+                                failedCount > 0
+                                    ? "\(failedCount) 项异常 · 悬停方块查看详情"
+                                    : (passedCount == cells.count && !cells.isEmpty
+                                        ? "\(passedCount)/\(cells.count) 全部通过 · 悬停查看分项"
+                                        : "悬停或点击方块查看分项")
+                            )
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(failedCount > 0 ? theme.danger.opacity(0.90) : Color.white.opacity(0.46))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                        }
+                        .id(footerKey)
+                        .transition(.opacity)
                     }
-                    .padding(.top, 2)
-                    .transition(.opacity)
                 }
+                .frame(height: 18)
+                .padding(.top, 2)
+                .animation(motion ? .easeOut(duration: 0.16) : nil, value: footerKey)
             }
-            .animation(motion ? GuardTokens.tap : nil, value: showFooter)
         }
         .onAppear { appeared = true }
     }
@@ -5917,10 +7002,11 @@ struct CometBeam: View {
     var rest: Double = 0
     var thickness: CGFloat = 2
     @Environment(\.guardMotion) private var motion
+    @Environment(\.guardWindowVisible) private var windowVisible
     @Environment(\.controlActiveState) private var controlActive
 
     var body: some View {
-        let live = motion && running && controlActive != .inactive
+        let live = windowVisible && motion && running && controlActive != .inactive
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !live)) { tl in
             Canvas { ctx, size in
                 guard live else { return }
@@ -6082,50 +7168,125 @@ struct FocusedSearchField: View {
 
     var body: some View {
         let active = isFocused.wrappedValue
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(active ? theme.accent : .secondary)
-            TextField(placeholder, text: $text)
-                .textFieldStyle(.plain)
-                .tint(theme.accent)
-                .font(.callout)
-                .focused(isFocused)
-            if !text.isEmpty {
-                Button {
-                    text = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+        let hasText = !text.isEmpty
+        let useMetal = LiquidGlassMetalCore.shared.isAvailable
+        let shape = Capsule()
+        let barHeight: CGFloat = 34
+
+        if useMetal {
+            HStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(active ? .white.opacity(0.90) : .secondary)
+                    TextField(placeholder, text: $text)
+                        .textFieldStyle(.plain)
+                        .tint(theme.accent)
+                        .font(.callout)
+                        .focused(isFocused)
+                    if !hasText, let badgeText {
+                        StatusPill(text: badgeText, tint: badgeTint)
+                            .transition(.opacity)
+                    }
                 }
-                .buttonStyle(.plain)
-                .transition(.scale(scale: 0.5).combined(with: .opacity))
-            } else if let badgeText {
-                StatusPill(text: badgeText, tint: badgeTint)
-                    .transition(.opacity)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .frame(height: barHeight)
+
+                // Separate (×) clear button rides centered inside the budded Metal SDF circular droplet!
+                if hasText {
+                    Spacer(minLength: LiquidGlassSearchBackdrop.dropletGap)
+                        .frame(width: LiquidGlassSearchBackdrop.dropletGap)
+                    Button {
+                        GuardHaptics.tap()
+                        GuardSoundEngine.tick()
+                        withAnimation(motion ? GuardTokens.snappy : nil) { text = "" }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .frame(width: barHeight, height: barHeight)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空搜索")
+                    .help("清空搜索")
+                    .transition(.scale(scale: 0.55).combined(with: .opacity))
+                }
             }
-        }
-        .animation(motion ? GuardTokens.snappy : nil, value: text.isEmpty)
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(Color.white.opacity(active ? 0.075 : 0.05), in: shape)
-        .overlay(
-            shape.strokeBorder(
-                active ? theme.accent.opacity(0.56) : Color.white.opacity(0.10),
-                lineWidth: active ? 1.0 : 0.75
+            .animation(motion ? .spring(response: 0.36, dampingFraction: 0.68) : nil, value: hasText)
+            .background {
+                LiquidGlassSearchBackdrop(
+                    hasText: hasText,
+                    isFocused: active,
+                    accent: theme.accent,
+                    surface: theme.cardInner,
+                    reducedMotion: !motion
+                )
+                .padding(.horizontal, -LiquidGlassSearchBackdrop.padX)
+                .padding(.vertical, -LiquidGlassSearchBackdrop.padY)
+                .allowsHitTesting(false)
+            }
+            .frame(height: barHeight)
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(active ? theme.accent : .secondary)
+                TextField(placeholder, text: $text)
+                    .textFieldStyle(.plain)
+                    .tint(theme.accent)
+                    .font(.callout)
+                    .focused(isFocused)
+                if hasText {
+                    Button {
+                        text = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+                } else if let badgeText {
+                    StatusPill(text: badgeText, tint: badgeTint)
+                        .transition(.opacity)
+                }
+            }
+            .animation(motion ? GuardTokens.snappy : nil, value: text.isEmpty)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background {
+                ZStack {
+                    shape.fill(Color.white.opacity(active ? 0.088 : 0.055))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(active ? 0.12 : 0.065), .clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+                }
+                .clipShape(shape)
+            }
+            .overlay(
+                LiquidFresnelRim(
+                    shape: shape,
+                    tint: active ? theme.accent : .white,
+                    intensity: active ? 1.15 : 0.58,
+                    chromatic: active,
+                    lineWidth: active ? 1.0 : 0.75
+                )
             )
-        )
-        // Focus: a soft outer ring grows out from the field.
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(theme.accent.opacity(active ? 0.22 : 0), lineWidth: 3)
-                .padding(-3)
-                .scaleEffect(active ? 1 : 0.97)
-        )
-        .shadow(color: active ? theme.accent.opacity(0.16) : .clear, radius: 8, y: 1)
-        .animation(motion ? GuardTokens.snappy : nil, value: active)
+            .background(
+                Capsule()
+                    .strokeBorder(theme.accent.opacity(active ? 0.26 : 0), lineWidth: 3)
+                    .padding(-3)
+                    .scaleEffect(active ? 1 : 0.97)
+            )
+            .shadow(color: active ? theme.accent.opacity(0.20) : .black.opacity(0.18), radius: active ? 10 : 4, y: 1.5)
+            .animation(motion ? GuardTokens.snappy : nil, value: active)
+        }
     }
 }
 
@@ -6195,15 +7356,17 @@ struct ThemeSwatchPicker: View {
     private func swatchCard(_ item: FlightDeckTheme) -> some View {
         let isSelected = selection == item.rawValue
         let isHovered = hoveredID == item.rawValue
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
 
         Button {
+            GuardHaptics.levelChange()
+            GuardSoundEngine.tick()
             withAnimation(motion ? GuardTokens.snappy : nil) { selection = item.rawValue }
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                // Miniature dark globe-stage + accent orb preview
+            VStack(alignment: .leading, spacing: 7) {
+                // Miniature dark globe-stage + palette orb specimen
                 ZStack(alignment: .topTrailing) {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: [item.passTop, item.night],
@@ -6212,56 +7375,70 @@ struct ThemeSwatchPicker: View {
                             )
                         )
                         .overlay(
-                            HStack(spacing: 4) {
+                            HStack(spacing: 4.5) {
                                 Circle()
                                     .fill(item.accent)
                                     .frame(width: 9, height: 9)
-                                    .shadow(color: item.accent.opacity(0.8), radius: 4)
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .shadow(color: item.accent.opacity(0.75), radius: 4)
+                                Capsule()
                                     .fill(Color.white.opacity(0.28))
                                     .frame(width: 24, height: 3.5)
                                 Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 8)
                         )
-                        .frame(height: 28)
+                        .frame(height: 30)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(item.accent.opacity(isSelected ? 0.55 : 0.18), lineWidth: 0.7)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(isSelected ? 0.22 : 0.10), lineWidth: 0.7)
                         )
 
-                    if isSelected {
-                        ZStack {
-                            Circle().fill(item.accent).frame(width: 14, height: 14)
-                            AnimatedCheckGlyph(drawn: true)
-                                .stroke(Color(red: 0.04, green: 0.08, blue: 0.11), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
-                                .frame(width: 7, height: 7)
-                        }
-                        .offset(x: -3, y: 3)
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(0.95))
+                            .frame(width: 15, height: 15)
+                            .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                        AnimatedCheckGlyph(drawn: isSelected)
+                            .stroke(Color(red: 0.06, green: 0.08, blue: 0.11), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+                            .frame(width: 7, height: 7)
                     }
+                    .offset(x: -4, y: 4)
+                    .scaleEffect(isSelected ? 1.0 : 0.42)
+                    .opacity(isSelected ? 1.0 : 0.0)
+                    .animation(motion ? .spring(response: 0.30, dampingFraction: 0.68) : nil, value: isSelected)
                 }
 
                 Text(item.displayName)
-                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? .white : .secondary)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .white.opacity(0.96) : .white.opacity(0.56))
                     .lineLimit(1)
             }
-            .padding(7)
+            .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? item.accent.opacity(0.12) : Color.white.opacity(isHovered ? 0.065 : 0.035),
-                in: shape
-            )
+            .background {
+                ZStack {
+                    shape.fill(Color.white.opacity(isSelected ? 0.11 : (isHovered ? 0.075 : 0.04)))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(isSelected ? 0.12 : 0.05), .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+                .clipShape(shape)
+            }
             .overlay(
-                shape.strokeBorder(
-                    isSelected ? item.accent.opacity(0.62) : Color.white.opacity(isHovered ? 0.18 : 0.09),
-                    lineWidth: isSelected ? 1.05 : 0.75
+                LiquidFresnelRim(
+                    shape: shape,
+                    tint: .white,
+                    intensity: isSelected ? 1.08 : (isHovered ? 0.78 : 0.45),
+                    chromatic: false,
+                    lineWidth: isSelected ? 0.95 : 0.75
                 )
             )
-            .scaleEffect(isHovered && !isSelected && motion ? 1.02 : 1.0)
-            .animation(motion ? GuardTokens.tap : nil, value: isHovered)
         }
-        .buttonStyle(CockpitKeyPressStyle())
+        .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 13, tint: .white, wobbleScale: 0.78))
         .onHover { hoveredID = $0 ? item.rawValue : (hoveredID == item.rawValue ? nil : hoveredID) }
     }
 }

@@ -152,6 +152,53 @@ class OrdinaryLockedTests(unittest.TestCase):
         self.assertTrue(r.state['networkReleased'])
         r.trip.assert_not_called()
 
+    def test_ordinary_locked_throttles_idle_scans_when_strict_gate_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            r = make_resident(self)
+            r.state = {'phase': 'ORDINARY_LOCKED', 'strictLaunchGateAvailable': True}
+            r.config_job = None
+            r.proof_job = None
+            r.last_proof = 100.0
+            r.last_security = 100.0
+            r.last_locked_scan = 0.0
+            r.last_lease = 100.0
+            r.last_status_refresh = 100.0
+            r.handle_locked_launch = Mock(return_value=False)
+            r.gatecheck = Mock()
+            r.pool = Mock()
+
+            # t=100.25: first tick runs scan, does NOT run gatecheck or proof yet.
+            with patch('resident.RUN', run), patch('resident.write_lease'), patch('resident.continuous', return_value=100.25):
+                r.tick()
+            self.assertEqual(r.handle_locked_launch.call_count, 1)
+            r.gatecheck.assert_not_called()
+            r.pool.submit.assert_not_called()
+
+            # t=100.50: within 1.0s process scan throttle -> skips redundant process scan.
+            with patch('resident.RUN', run), patch('resident.write_lease'), patch('resident.continuous', return_value=100.50):
+                r.tick()
+            self.assertEqual(r.handle_locked_launch.call_count, 1)
+
+            # t=106.0: past 1.0s scan interval (runs scan), still inside 15s security & 30s proof intervals.
+            with patch('resident.RUN', run), patch('resident.write_lease'), patch('resident.continuous', return_value=106.0):
+                r.tick()
+            self.assertEqual(r.handle_locked_launch.call_count, 2)
+            r.gatecheck.assert_not_called()
+            r.pool.submit.assert_not_called()
+
+            # t=116.0: past 15s security interval -> runs gatecheck; still under 30s proof interval.
+            with patch('resident.RUN', run), patch('resident.write_lease'), patch('resident.continuous', return_value=116.0):
+                r.tick()
+            self.assertEqual(r.gatecheck.call_count, 1)
+            r.pool.submit.assert_not_called()
+
+            # t=131.0: past 30s proof interval -> submits denial_test proof job; ORDINARY_LOCKED never writes lease.
+            with patch('resident.RUN', run), patch('resident.write_lease') as wl, patch('resident.continuous', return_value=131.0):
+                r.tick()
+            self.assertEqual(r.pool.submit.call_count, 1)
+            wl.assert_not_called()
+
 
 class HoldRecheckTests(unittest.TestCase):
     POLICY = {'interface': 'en0', 'server': '192.168.0.1', 'network': '192.168.0.0/24'}

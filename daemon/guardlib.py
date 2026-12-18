@@ -314,7 +314,8 @@ def protected_processes(m=None):
 
 def stop_protected_apps(m=None):
     import signal
-    killed=[];descendant_killed=[];touched_ttys=set();start=continuous();deadline=start+5;grace_until=start+0.8;zeros=0;termed=set()
+    from protected_apps import owning_app
+    killed=[];descendant_killed=[];touched_ttys=set();start=continuous();deadline=start+5;force_kill_at=start+2.6;force_kill_all_at=start+2.9;zeros=0;termed=set()
     tracked_descendants={};last_desc_scan=0.0;seen_roots=set()
     try:
         # Snapshot descendant processes BEFORE sending SIGTERM so MCP servers, private runtimes,
@@ -345,9 +346,23 @@ def stop_protected_apps(m=None):
                     if pid in found:
                         return 0 if path in main_paths else 1
                     return 2
+                # Never signal an Electron/Chromium app's GPU/Renderer helpers or descendants while its main
+                # executable is still alive:
+                # - Before force_kill_at (2.6s): main gets SIGTERM and shuts down its own helpers cleanly.
+                # - At force_kill_at: SIGKILL main FIRST (macOS CrashReporter ignores SIGKILL); remaining helpers
+                #   and descendants are killed on the very next 0.1s tick once main is gone (fallback at 2.9s).
+                live_main_owners={o for pid,path in found.items() if path in main_paths for o in (owning_app(path,m),) if o}
                 ordered=sorted(active.items(),key=_kill_rank)
-                force_kill=now>=grace_until
+                force_kill=now>=force_kill_at
+                force_kill_all=now>=force_kill_all_at
+                defer_helpers=(not force_kill_all) and bool(live_main_owners)
                 for pid,path in ordered:
+                    rank=_kill_rank((pid,path))
+                    if defer_helpers:
+                        if rank==1 and owning_app(path,m) in live_main_owners:
+                            continue
+                        if rank==2:
+                            continue
                     if not force_kill and pid in termed:
                         continue
                     if processes().get(pid)==path:

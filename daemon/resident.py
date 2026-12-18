@@ -77,10 +77,11 @@ from proxy_clients import (
 from redact import redact_data
 from self_profile import SelfProfile
 
-BACKEND_REVISION = 52
+BACKEND_REVISION = 56
 STRUCTURE_CHECK_INTERVAL = 3.0
-LEASE_INTERVAL = 1.5
+LEASE_INTERVAL = 3.0
 STATUS_CACHE_INTERVAL = 1.0
+IDLE_STATUS_CACHE_INTERVAL = 3.0
 EXIT_PROBE_INTERVAL = 15.0
 # A probe bounds itself (DoH up to ~20 s over two endpoints, curl 6 s, 204 diagnosis 5 s);
 # this only catches a job that never returns, measured from when it actually starts.
@@ -89,7 +90,7 @@ TRANSIENT_VERIFY_ATTEMPTS = 2
 TRANSIENT_VERIFY_RETRY_DELAY = 2.0
 # Declared upper bounds for long synchronous steps, during which the lease stays fresh.
 # Each is the sum of the step's own bounded timeouts with margin; past it SleepFence acts.
-# Arm and recheck include up to two Chrome self-check attempts (each: start 15 s, CDP list 4 s,
+# Arm and recheck include up to two Chrome self-check attempts (each: start 30 s, CDP list 4 s,
 # script 10 s, teardown 4 s).
 VERIFY_LEASE_BUDGET = 90.0
 RECHECK_LEASE_BUDGET = 150.0
@@ -98,8 +99,12 @@ LEAK_PROBE_INTERVAL = 30.0
 # Learning reads Clash's connection list while paused (normal use) and while guarded.
 DOMAIN_LEARN_INTERVAL = 10.0
 SECURITY_CHECK_INTERVAL = 10.0
-SECURITY_CHECK_TIMEOUT = 25.0
+SECURITY_CHECK_TIMEOUT = 35.0
+INVENTORY_CHECK_TIMEOUT = 120.0
 LOCKED_SECURITY_CHECK_INTERVAL = 5.0
+ORDINARY_LOCKED_SECURITY_CHECK_INTERVAL = 15.0
+ORDINARY_LOCKED_PROCESS_CHECK_INTERVAL = 1.0
+ORDINARY_LOCKED_PROOF_INTERVAL = 30.0
 # Wait briefly after PF BLOCK so Santa can finish hashing large binaries (~200-400 ms) in AUTH_EXEC
 # before stop_protected_apps() sends SIGTERM.
 AUTH_EXEC_SETTLE_SECONDS = 1.0
@@ -121,6 +126,7 @@ BROWSER_EVIDENCE_ROWS = ('browser', 'browser-dns', 'webrtc', 'privacy')
 #   hold -> block, lock and freeze protected targets, then recheck (no kill)
 #   trip -> whole-machine block, lock and kill protected targets
 #   keep -> stay in the current phase; it already blocks or has nothing to protect
+_FENCE_PHASES = ('CHECKING', 'BROWSER_CHECKING', 'GUARDED', 'WAKE_CHECKING', 'WAKE_BROWSER_CHECKING')
 _FENCE_EVENTS = {'sleep': 'hold', 'network': 'hold', 'failure': 'trip'}
 _BLOCKED_EVENTS = {'sleep': 'keep', 'network': 'keep', 'failure': 'trip'}
 _INERT_EVENTS = {'sleep': 'keep', 'network': 'keep', 'failure': 'keep'}
@@ -198,6 +204,7 @@ class Resident(Guard):
         self.last_lease = 0.0
         self.last_status_refresh = 0.0
         self.last_security = 0.0
+        self.last_locked_scan = 0.0
         self.last_wake_check = 0.0
         self.last_inventory = 0.0
         self.last_leak = 0.0
@@ -210,7 +217,7 @@ class Resident(Guard):
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
         # The exit check is security-critical: it never queues behind other background jobs.
         self.exit_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        self.lease_budget = LeaseBudget(write_lease)
+        self.lease_budget = LeaseBudget(write_lease, interval=2.5)
         self.inventory_job = None
         self.security_job = None
         self.leak_job = None
@@ -1767,13 +1774,14 @@ class Resident(Guard):
         if self.connectivity.poll():
             self.state['networkRestored'] = self.connectivity.value['status'] == 'passed'
             self.emit('ORDINARY_CONNECTIVITY_CHECKED', result=self.connectivity.value)
+            self.publish_status_cache()
 
         now = continuous()
-        if now - self.last_status_refresh >= STATUS_CACHE_INTERVAL:
+        phase = self.state['phase']
+        cache_interval = IDLE_STATUS_CACHE_INTERVAL if phase in ('PAUSED', 'ORDINARY_LOCKED') else STATUS_CACHE_INTERVAL
+        if now - self.last_status_refresh >= cache_interval:
             self.publish_status_cache()
             self.last_status_refresh = now
-
-        phase = self.state['phase']
         if phase == 'PAUSED':
             if self.bundle and now - self.last_start_readiness >= START_READINESS_INTERVAL:
                 self.last_start_readiness = now
@@ -1804,10 +1812,11 @@ class Resident(Guard):
             self.gate.lastEvidence = self.state['launchProof']
             self.gate.proofAt = time.monotonic()
 
+        proof_interval = ORDINARY_LOCKED_PROOF_INTERVAL if phase == 'ORDINARY_LOCKED' else 10.0
         if (
             phase in ('GUARDED', 'COOLDOWN', 'WAITING_FOR_CORE', 'WAITING_FOR_NETWORK', 'ORDINARY_LOCKED')
             and not self.proof_job
-            and now - self.last_proof > 10
+            and now - self.last_proof > proof_interval
         ):
             def prove():
                 gate = LaunchGate(self.m)
@@ -1842,7 +1851,7 @@ class Resident(Guard):
                     self.checked('integrity', job.result, '所选应用的签名程序清单未变化')
                     self.inventory_job = None
                     self.last_inventory = now
-                elif now - started > 45:
+                elif now - started > INVENTORY_CHECK_TIMEOUT:
                     raise CheckFailure('integrity', '应用完整性检查超时')
             elif now - self.last_inventory > 15:
                 self.inventory_job = (self.pool.submit(self.gate.unchanged), now)
@@ -1944,9 +1953,17 @@ class Resident(Guard):
                 self.restore_ordinary()
 
         elif phase == 'ORDINARY_LOCKED':
-            if self.handle_locked_launch(ordinary=True):
-                return
-            if now - self.last_security > LOCKED_SECURITY_CHECK_INTERVAL:
+            last_scan = getattr(self, 'last_locked_scan', 0.0)
+            if now - last_scan >= ORDINARY_LOCKED_PROCESS_CHECK_INTERVAL:
+                self.last_locked_scan = now
+                if self.handle_locked_launch(ordinary=True):
+                    return
+            sec_interval = (
+                ORDINARY_LOCKED_SECURITY_CHECK_INTERVAL
+                if self.state.get('strictLaunchGateAvailable')
+                else LOCKED_SECURITY_CHECK_INTERVAL
+            )
+            if now - self.last_security > sec_interval:
                 self.gatecheck(True, proof=False)
                 self.last_security = continuous()
 
@@ -1971,7 +1988,8 @@ class Resident(Guard):
                 if self.hold_ready():
                     self.recheck_hold()
 
-        self._refresh_lease()
+        if phase in _FENCE_PHASES:
+            self._refresh_lease()
 
     def tick_failure(self, error):
         """The single entry for every check failure, from the main loop or a user action."""
@@ -2004,7 +2022,8 @@ class Resident(Guard):
                     self.state.update(phase='ERROR', reason='无法核验阻断: ' + str(fatal))
                     self.emit('FAILURE_UNVERIFIED')
             try:
-                name, result = self.q.get(timeout=0.25)
+                wait_timeout = 1.0 if self.state.get('phase') in ('PAUSED', 'ORDINARY_LOCKED') else 0.25
+                name, result = self.q.get(timeout=wait_timeout)
                 if result.expired():
                     continue
                 try:

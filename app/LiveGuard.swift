@@ -585,17 +585,24 @@ final class InputActivityMonitor: @unchecked Sendable {
                 self?.reportInputActivity()
             }
             let center = NotificationCenter.default
-            activationObservers = [NSApplication.didBecomeActiveNotification, NSWindow.didBecomeKeyNotification].map {
+            activationObservers = [
+                NSApplication.didBecomeActiveNotification,
+                NSApplication.didResignActiveNotification,
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didChangeOcclusionStateNotification,
+            ].map {
                 center.publisher(for: $0).sink { [weak self] _ in self?.schedulePolling() }
             }
             schedulePolling()
         }
     }
-    /// Every second while the window is in front or a transition is under way; every 5 s otherwise (the
-    /// menu bar icon still follows). Re-evaluated after every poll and whenever the app or a window comes
-    /// to the front, so the timer itself never wakes more often than the chosen interval.
+    /// Every second while the window is visible in front or a transition is under way; every 5 s otherwise (the
+    /// menu bar icon still follows). Re-evaluated after every poll and whenever the app or window visibility changes,
+    /// so the timer itself never wakes more often than the chosen interval.
     private var desiredPollInterval: TimeInterval {
-        let hasVisibleWindow = NSApp?.windows.contains { $0.isVisible && !$0.isMiniaturized && $0.canBecomeMain } ?? false
+        let hasVisibleWindow = NSApp?.windows.contains {
+            $0.isVisible && !$0.isMiniaturized && $0.canBecomeMain && $0.occlusionState.contains(.visible)
+        } ?? false
         let foreground = hasVisibleWindow && (NSApp?.isActive ?? false)
         let transitional = busy || ["CHECKING", "BROWSER_CHECKING", "WAKE_CHECKING", "WAKE_BROWSER_CHECKING", "COOLDOWN", "RESTORING", "BLOCKED", "WAITING_FOR_CORE", "WAITING_FOR_NETWORK"].contains(phase)
         return foreground || transitional ? 1 : 5
@@ -616,7 +623,7 @@ final class InputActivityMonitor: @unchecked Sendable {
     var busy: Bool { operation != nil }
     var phase: String { connected ? snapshot?.phase ?? "UNKNOWN" : "UNAVAILABLE" }
     /// The backend built from the same source as this app; `tests/test_preflight.py` keeps it equal to the daemon's.
-    static let backendRevision = 52
+    static let backendRevision = 56
     /// Any revision of this backend: enough to pause it safely and to show its state.
     var supported: Bool { connected && snapshot?.recoveryRevision != nil }
     /// App and backend are installed together, so one revision match covers every capability.

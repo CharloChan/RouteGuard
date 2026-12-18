@@ -26,7 +26,7 @@ actor TestSender {
             for _ in 0..<200 { if !store.busy { return }; try await Task.sleep(nanoseconds: 10_000_000) }
             fatalError("operation did not settle")
         }
-        let json = #"{"phase":"PAUSED","recoveryRevision":52,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
+        let json = #"{"phase":"PAUSED","recoveryRevision":56,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
         let base = try JSONDecoder().decode(LiveSnapshot.self, from: Data(json.utf8))
         let s = LiveStore(autoRefresh: false); s.receive(base)
         check(s.dailyReady && s.canArm && s.canProbe, "installed closed Chrome can start")
@@ -415,6 +415,46 @@ actor TestSender {
         quiet.receive(changed)
         check(redraws > 0 && quiet.phase == "GUARDED", "changed status reply still publishes")
         redrawWatch.cancel()
+        // Liquid Glass optical engine: spring convergence, press morph optics, and 16-byte Metal uniform layout.
+        var spring = LiquidSpring(x: 0)
+        var maxX = 0.0
+        var stillMoving = true
+        for _ in 0..<240 {
+            stillMoving = spring.step(to: 1.0, omega: LiquidSpring.pressOmega, zeta: LiquidSpring.pressZeta, dt: 1.0 / 60.0)
+            maxX = max(maxX, spring.x)
+            if !stillMoving { break }
+        }
+        check(!stillMoving && spring.x == 1.0 && spring.v == 0.0 && maxX > 1.03, "underdamped liquid press spring overshoots slightly and settles cleanly to zero velocity")
+        let restLens = LiquidOpticsMath.morphLens(press: 0.0, center: .zero, restSize: CGSize(width: 22, height: 18), lensSize: CGSize(width: 32, height: 26), frostAtRest: 1.0)
+        let activeLens = LiquidOpticsMath.morphLens(press: 1.0, center: .zero, restSize: CGSize(width: 22, height: 18), lensSize: CGSize(width: 32, height: 26), frostAtRest: 1.0)
+        check(restLens.frost > 0.95 && activeLens.frost < 0.01 && activeLens.refract > restLens.refract && activeLens.dispersion > restLens.dispersion, "pressed liquid glass morphs from frosted pill to clear refracting & dispersing lens")
+        check(MemoryLayout<LiquidLensUniforms>.stride == 256, "Metal LiquidLensUniforms stays strictly 16-byte SIMD4 aligned (16 x float4)")
+        let bridgeDepth = LiquidOpticsMath.smoothUnion(0.0, 0.0, softness: 12.0)
+        check(abs(bridgeDepth - (-3.0)) < 1e-6, "polynomial smoothUnion metaball creates exact -k/4 liquid neck depth")
+        let pulled = LiquidOpticsMath.pullOffset(dx: 120.0, dy: 0.0, reach: 6.5)
+        check(pulled.x > 6.0 && pulled.x <= 6.5 && abs(pulled.y) < 1e-6, "gel PULL resistance curve smoothly saturates within reach")
+        var hoverY = LiquidSpring(x: 1.0)
+        var hoverPeak = 1.0
+        for _ in 0..<240 {
+            _ = hoverY.step(to: 1.045, omega: LiquidSpring.hoverYOmega, zeta: LiquidSpring.hoverYZeta, dt: 1.0 / 60.0)
+            hoverPeak = max(hoverPeak, hoverY.x)
+        }
+        check(hoverPeak > 1.052 && abs(hoverY.x - 1.045) < 1e-3, "out-of-phase hover droplet spring exhibits expressive overshoot and settles cleanly")
+        check(LiquidGlassTabsRepresentable.trackWidth(for: ["常规", "隐私", "主题"], badgeIndex: nil) > 130, "Metal GlassTabs calculates positive deterministic track layout for Chinese titles")
+        let popupCtrl = LiquidPopupController()
+        var pickedPopupID = ""
+        popupCtrl.present(
+            id: "test.city",
+            anchorRect: CGRect(x: 200, y: 300, width: 96, height: 26),
+            items: [
+                LiquidPopupItem(id: "auto", title: "按系统时区", isSelected: true),
+                LiquidPopupItem(id: "taipei", title: "台北"),
+            ]
+        ) { pickedPopupID = $0 }
+        check(popupCtrl.session?.id == "test.city" && popupCtrl.session?.items.count == 2, "LiquidPopupController opens grow-popup session cleanly")
+        popupCtrl.select("taipei")
+        check(pickedPopupID == "taipei" && popupCtrl.session == nil, "LiquidPopupController dispatches selection and dismisses cleanly")
+        check(GuardTokens.cardRadius == 16 && GuardTokens.innerRadius == 16 && GuardTokens.compactCardRadius == 12, "Single-layer GlassCard geometry uses calibrated concentric 16pt / 12pt radii")
         print("\(assertions) daily UI and action-flow assertions passed")
     }
 }

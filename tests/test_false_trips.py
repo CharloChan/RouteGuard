@@ -316,6 +316,57 @@ class ParallelDNSProbeTests(unittest.TestCase):
     def test_uid_script_probes_dns_targets_in_parallel(self):
         compile(leak_checks._UID_PROBE_SCRIPT, '<uid-probe>', 'exec')
         self.assertIn('pool.map(dns_one,dns_targets)', leak_checks._UID_PROBE_SCRIPT)
+        self.assertNotIn('/usr/bin/curl', leak_checks._UID_PROBE_SCRIPT)
+
+    def test_launch_gate_cli_retries_once_on_timeout(self):
+        from launch_gate import LaunchGate
+
+        gate = LaunchGate({})
+        ok = subprocess.CompletedProcess(['santactl', 'status'], 0, '{"daemon":{"mode":"Monitor"}}', '')
+        with patch('launch_gate.cmd', side_effect=[subprocess.TimeoutExpired(['santactl'], 10), ok]) as mocked:
+            out = gate.cli('status', '--json')
+        self.assertIn('Monitor', out)
+        self.assertEqual(mocked.call_count, 2)
+
+        with patch('launch_gate.cmd', side_effect=subprocess.TimeoutExpired(['santactl'], 10)), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            gate.cli('status', '--json')
+
+    def test_fileinfo_batches_isolates_large_binaries_by_byte_budget(self):
+        from launch_gate import FILEINFO_TIMEOUT, LaunchGate
+
+        sizes = {
+            '/s1': 2 * 1024 * 1024,
+            '/s2': 2 * 1024 * 1024,
+            '/claude-a': 366 * 1024 * 1024,
+            '/claude-b': 303 * 1024 * 1024,
+            '/s3': 2 * 1024 * 1024,
+        }
+        with patch('launch_gate.os.path.getsize', side_effect=lambda p: sizes[p]):
+            batches = LaunchGate._fileinfo_batches(list(sizes.keys()))
+        self.assertEqual(batches, [['/s1', '/s2'], ['/claude-a'], ['/claude-b'], ['/s3']])
+
+        gate = LaunchGate({})
+        ok = subprocess.CompletedProcess(['santactl'], 0, '[]', '')
+        with patch('launch_gate.cmd', return_value=ok) as mocked:
+            gate.cli('fileinfo', '--json', '--key', 'Rule', '/claude-a')
+            self.assertEqual(mocked.call_args.kwargs['timeout'], FILEINFO_TIMEOUT)
+            gate.cli('status', '--json')
+            self.assertEqual(mocked.call_args.kwargs['timeout'], 10)
+
+    def test_codesign_verify_retries_once_on_timeout_but_rejects_bad_signature_immediately(self):
+        import protected_apps
+
+        ok = subprocess.CompletedProcess(['codesign'], 0, '', '')
+        with patch('protected_apps.cmd', side_effect=[subprocess.TimeoutExpired(['codesign'], 30), ok]) as mocked:
+            protected_apps._codesign_verify('/tmp/big-cli')
+        self.assertEqual(mocked.call_count, 2)
+        self.assertEqual(mocked.call_args.kwargs['timeout'], protected_apps.CODESIGN_VERIFY_TIMEOUT)
+
+        with patch('protected_apps.cmd', side_effect=RuntimeError('code object is not signed at all')) as mocked:
+            with self.assertRaisesRegex(RuntimeError, 'not signed'):
+                protected_apps._codesign_verify('/tmp/tampered')
+        self.assertEqual(mocked.call_count, 1)
 
 
 class CompanionRotationTests(unittest.TestCase):

@@ -1,10 +1,14 @@
 """Declared lease budgets: long steps keep SleepFence's lease fresh only within their bound."""
+import os
+import tempfile
 import time
 import unittest
-from unittest.mock import MagicMock, Mock
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
 
+import guard_service
 import resident
-from guard_service import LeaseBudget
+from guard_service import LeaseBudget, write_lease
 from resident import Resident
 from support import make_resident
 
@@ -49,6 +53,30 @@ class LeaseBudgetTests(unittest.TestCase):
         # Coverage is bounded: a hung daemon is still caught within a few minutes at most.
         for value in (resident.VERIFY_LEASE_BUDGET, resident.RECHECK_LEASE_BUDGET, resident.ARM_LEASE_BUDGET):
             self.assertLessEqual(value, 180)
+
+    def test_write_lease_updates_fixed_width_file_in_place_without_inode_churn(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            lease = run / 'lease'
+            # Simulate legacy longer variable-length lease file before upgrade.
+            lease.write_text('123456.789123456789123456789')
+            with patch.object(guard_service, 'RUN', run), patch.object(guard_service, 'continuous', return_value=12345.678):
+                write_lease()
+            st1 = lease.stat()
+            text1 = lease.read_text()
+            self.assertEqual(len(text1), guard_service._LEASE_WIDTH)
+            self.assertEqual(text1, text1.strip())
+            self.assertAlmostEqual(float(text1), 12345.678, places=3)
+            self.assertEqual(st1.st_mode & 0o777, 0o600)
+
+            with patch.object(guard_service, 'RUN', run), patch.object(guard_service, 'continuous', return_value=98765.432):
+                write_lease()
+            st2 = lease.stat()
+            text2 = lease.read_text()
+            self.assertEqual(st1.st_ino, st2.st_ino)
+            self.assertEqual(len(text2), guard_service._LEASE_WIDTH)
+            self.assertAlmostEqual(float(text2), 98765.432, places=3)
+            self.assertFalse((run / 'lease.tmp').exists())
 
 
 if __name__ == '__main__':

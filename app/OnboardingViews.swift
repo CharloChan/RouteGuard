@@ -160,8 +160,7 @@ struct PreflightReadinessView: View {
                             .foregroundStyle(.white.opacity(0.92))
                     }
                     .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background((report.ready ? theme.accent : Color.orange).opacity(0.14), in: Capsule())
-                    .overlay(Capsule().strokeBorder((report.ready ? theme.accent : Color.orange).opacity(0.32), lineWidth: 0.8))
+                    .liquidGlass(in: Capsule(), tier: .clear, tint: report.ready ? nil : Color.orange)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 9)
@@ -215,11 +214,29 @@ struct PreflightReadinessView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(
-            LinearGradient(colors: [theme.passTop, theme.passBottom], startPoint: .top, endPoint: .bottom),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .background {
+            let cardShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+            ZStack {
+                LiquidVisualEffectBackdrop(material: .popover, blendingMode: .withinWindow, emphasized: true)
+                cardShape.fill(Color(red: 0.135, green: 0.142, blue: 0.158).opacity(0.68))
+                LinearGradient(
+                    colors: [Color.white.opacity(0.09), Color.white.opacity(0.015), .clear],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+            .clipShape(cardShape)
+        }
+        .overlay(
+            LiquidFresnelRim(
+                shape: RoundedRectangle(cornerRadius: 22, style: .continuous),
+                tint: report.ready ? .white : Color.orange,
+                intensity: 0.94,
+                chromatic: !report.ready,
+                lineWidth: 0.95
+            )
         )
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.11), lineWidth: 0.9))
+        .shadow(color: .black.opacity(0.54), radius: 20, y: 8)
         .animation(motion ? GuardTokens.smooth : nil, value: report)
     }
 
@@ -470,13 +487,8 @@ struct PreflightReadinessView: View {
                     Text("立即复检")
                         .font(.system(size: 10.5, weight: .semibold))
                 }
-                .foregroundStyle(theme.accent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(theme.accent.opacity(0.11), in: Capsule())
-                .overlay(Capsule().strokeBorder(theme.accent.opacity(0.30), lineWidth: 0.7))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GlassSecondaryButtonStyle(compact: true))
             .help("切回窗口时自动复检，也可点击手动复检")
 
             Spacer()
@@ -704,7 +716,7 @@ enum FirstUseTourStep: Int, CaseIterable, Equatable, Sendable {
     var cutoutCornerRadius: CGFloat {
         switch self {
         case .routeGlobe, .pauseAndFailClosed: return 22
-        case .topStatusBar: return 16
+        case .topStatusBar: return 19
         case .routesAndApps: return 16
         case .privacyAndAwake: return 14
         case .armProtection: return 14
@@ -719,7 +731,7 @@ enum FirstUseTourStep: Int, CaseIterable, Equatable, Sendable {
             let bottom = max(top + 140, raw.maxY - 18)
             return CGRect(x: raw.minX + 10, y: top, width: max(80, raw.width - 20), height: bottom - top)
         case .topStatusBar:
-            return raw.insetBy(dx: -4, dy: -4)
+            return raw.insetBy(dx: -5.5, dy: -4.5)
         case .routesAndApps:
             return raw.insetBy(dx: -4, dy: -2)
         case .privacyAndAwake:
@@ -1137,13 +1149,19 @@ struct FirstUseTourOverlay: View {
         .padding(.bottom, active.cardBelowCutout ? 13 : 19)
         .background {
             ZStack {
+                LiquidVisualEffectBackdrop(material: .popover, blendingMode: .withinWindow, emphasized: true)
                 LinearGradient(
-                    colors: [theme.passTop.opacity(0.97), theme.passBottom.opacity(0.985)],
+                    colors: [theme.passTop.opacity(0.82), theme.passBottom.opacity(0.88)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                LinearGradient(
+                    colors: [Color.white.opacity(0.12), Color.white.opacity(0.02), .clear, cardAccent.opacity(0.08)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
                 RadialGradient(
-                    colors: [cardAccent.opacity(0.18), theme.foil.opacity(0.55), .clear],
+                    colors: [cardAccent.opacity(0.20), theme.foil.opacity(0.60), .clear],
                     center: UnitPoint(x: cardHoverNorm.x, y: cardHoverNorm.y),
                     startRadius: 4,
                     endRadius: max(cardSize.width, 180) * 0.72
@@ -1162,10 +1180,14 @@ struct FirstUseTourOverlay: View {
             .allowsHitTesting(false)
         }
         .overlay(
-            shape
-                .strokeBorder(cardAccent.opacity(cardHovered ? 0.56 : 0.38), lineWidth: 1.0)
-                .allowsHitTesting(false)
-                .animation(.easeOut(duration: 0.18), value: cardHovered)
+            LiquidFresnelRim(
+                shape: shape,
+                tint: .white,
+                intensity: cardHovered ? 1.18 : 0.94,
+                chromatic: false,
+                lineWidth: 0.95
+            )
+            .animation(.easeOut(duration: 0.18), value: cardHovered)
         )
         .contentShape(shape)
         .onContinuousHover { hp in
@@ -1240,7 +1262,8 @@ struct FirstUseTourOverlay: View {
                     .foregroundStyle(isGuardedApp ? theme.accent : .white.opacity(0.68))
                 }
                 .padding(.horizontal, 9).padding(.vertical, 6)
-                .background((isGuardedApp ? theme.accent : Color.white).opacity(isGuardedApp ? 0.09 : 0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.65))
             }
             .padding(8)
             .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -1288,10 +1311,10 @@ struct FirstUseTourOverlay: View {
                             Text(miniScanning ? "扫描 \(miniScanStep)/25" : "体验体检波")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         }
-                        .foregroundStyle(theme.accent)
-                        .padding(.horizontal, 8.5).padding(.vertical, 4.5)
-                        .background(theme.accent.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(theme.accent.opacity(0.38), lineWidth: 0.7))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 9.5).padding(.vertical, 4.5)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
 
@@ -1335,10 +1358,10 @@ struct FirstUseTourOverlay: View {
                             .foregroundStyle(demoPrivacyOn ? theme.accent : .white.opacity(0.42))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).strokeBorder(demoPrivacyOn ? theme.accent.opacity(0.45) : Color.white.opacity(0.11), lineWidth: 0.8))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6.5)
+                    .background(Color.white.opacity(demoPrivacyOn ? 0.09 : 0.055), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(demoPrivacyOn ? 0.24 : 0.13), lineWidth: 0.8))
                 }
                 .buttonStyle(CockpitKeyPressStyle())
 
@@ -1365,8 +1388,8 @@ struct FirstUseTourOverlay: View {
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 34)
-                        .background(theme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(theme.accent.opacity(0.45), lineWidth: 0.85))
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.85))
                     }
                     .buttonStyle(.plain)
                     .transition(motion ? .opacity.combined(with: .scale(scale: 0.97)) : .opacity)
@@ -1414,9 +1437,9 @@ struct FirstUseTourOverlay: View {
                 miniNodeBadge("锁定固定出口", symbol: "lock.fill", tint: theme.accent)
             }
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(theme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(theme.accent.opacity(0.24), lineWidth: 0.7))
+            .padding(.horizontal, 10).padding(.vertical, 6.5)
+            .background(Color.white.opacity(0.055), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
         }
     }
 
@@ -1515,16 +1538,20 @@ struct FirstUseTourOverlay: View {
 
     private func flowPill(_ text: String, tint: Color, active: Bool) -> some View {
         let readableInk: Color = (tint == theme.danger)
-            ? Color(red: 1.0, green: 0.72, blue: 0.74)
+            ? Color(red: 1.0, green: 0.74, blue: 0.76)
             : (active ? tint : tint.opacity(0.88))
         return Text(text)
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(readableInk)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .background(theme.passBottom.opacity(0.95), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .background(tint.opacity(active ? 0.24 : 0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(tint.opacity(active ? 0.78 : 0.36), lineWidth: active ? 1.0 : 0.75))
+            .padding(.vertical, 5.5)
+            .background {
+                ZStack {
+                    Capsule().fill(theme.passBottom.opacity(0.94))
+                    Capsule().fill(Color.white.opacity(active ? 0.11 : 0.055))
+                }
+            }
+            .overlay(Capsule().strokeBorder(Color.white.opacity(active ? 0.24 : 0.12), lineWidth: 0.75))
     }
 
     private func triggerFocusPulse() {

@@ -126,10 +126,15 @@ class RunnerBudgetTests(unittest.TestCase):
         with self.assertRaisesRegex(BrowserInconclusive, '未在时限内取得回应'):
             validate_probe_report(GOOD, w, NONCE)
 
+    def test_slow_start_under_load_within_startup_budget_succeeds(self):
+        result, cdp = self.run_probe(ready=22.0, evaluate=lambda port, expr, timeout: GOOD)
+        self.assertEqual(result, EVIDENCE)
+        self.assertEqual(cdp.call_args.kwargs['timeout'], chrome_probe.SCRIPT_BUDGET)
+
     def test_chrome_that_never_starts_is_inconclusive(self):
         result, cdp = self.run_probe(ready=99.0, evaluate=lambda *a, **k: GOOD)
         self.assertIsInstance(result, BrowserInconclusive)
-        self.assertIn('未在 15 秒内启动完成', str(result))
+        self.assertIn(f'未在 {chrome_probe.STARTUP_BUDGET:.0f} 秒内启动完成', str(result))
         cdp.assert_not_called()
 
 
