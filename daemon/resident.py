@@ -77,7 +77,7 @@ from proxy_clients import (
 from redact import redact_data
 from self_profile import SelfProfile
 
-BACKEND_REVISION = 56
+BACKEND_REVISION = 57
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 3.0
 STATUS_CACHE_INTERVAL = 1.0

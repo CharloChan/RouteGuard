@@ -31,6 +31,9 @@ def read_yaml(path):
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 def free_port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
+REALITY_TEXT_KEYS = ('public-key', 'short-id')
+REALITY_BOOL_KEY = 'support-x25519mlkem768'
+
 def supported(node,role="front"):
     if node.get('type')=='hysteria2':
         if role!='front':return 'Hysteria2 当前仅支持作为前置'
@@ -44,6 +47,19 @@ def supported(node,role="front"):
     if any(node.get(k) for k in ('plugin','smux','client-certificate','client-key','certificate')):return '节点包含尚未验证的插件、复用或证书配置'
     if node.get('skip-cert-verify'):return '节点关闭了证书验证，不能作为保护链路'
     if not isinstance(node.get('server'),str) or not isinstance(node.get('port'),int) or not 1<=node['port']<=65535:return '节点地址或端口无效'
+    # Run the same allowlist in the node picker and before building the fixed chain.
+    opts=node.get('reality-opts')
+    if opts is not None:
+        if not isinstance(opts,dict):return 'Reality 参数无效：reality-opts 应为对象'
+        for key,value in opts.items():
+            if key in REALITY_TEXT_KEYS:
+                if not isinstance(value,str) or len(value)>=256:
+                    return 'Reality 参数无效：公钥和短 ID 应为长度小于 256 的字符串'
+            elif key==REALITY_BOOL_KEY:
+                if not isinstance(value,bool):
+                    return 'Reality 参数无效：support-x25519mlkem768 应为布尔值'
+            else:
+                return 'Reality 参数无效：包含不支持的选项'
     return ''
 def provider_runtime(m):
     return Path('/Library/Application Support/clash-verge-service/users')/str(m['uid'])/'runtime'
@@ -119,6 +135,7 @@ def daily_capabilities(m=None):
     return {
         'diagnosticBrowserBundleID': diagnostic_browser_bundle_id(m),
         'maxApplications': 16,
+        'realityOptionKeys': [*REALITY_TEXT_KEYS, REALITY_BOOL_KEY],
     }
 
 def validate_daily_apps(apps, m=None):
@@ -252,9 +269,7 @@ def clean_node(n,name,address,role="front"):
         except ValueError:out['servername']=n['server']
     if n.get('type')=='trojan' and not n.get('sni'):out['sni']=n['server']
     if n.get('reality-opts'):
-        opts=n['reality-opts']
-        if not isinstance(opts,dict) or set(opts)-{'public-key','short-id'} or not all(isinstance(v,str) and len(v)<256 for v in opts.values()):raise ValueError('Reality 参数无效')
-        out['reality-opts']=copy.deepcopy(opts)
+        out['reality-opts']=copy.deepcopy(n['reality-opts'])
     if n.get('alpn'):
         if not isinstance(n['alpn'],list) or not all(isinstance(x,str) and len(x)<100 for x in n['alpn']):raise ValueError('ALPN 无效')
         out['alpn']=n['alpn']
