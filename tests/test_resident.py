@@ -211,4 +211,17 @@ class LifecycleTests(unittest.TestCase):
                 g.pause()
         g.gate.release.assert_not_called()
         g.thaw.assert_not_called()
+    def test_check_start_readiness_blocks_when_tailscale_hijacks_system_dns(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / 'clash.yaml'
+            cfg.write_text('proxies: []\nrules: []\n')
+            import hashlib
+            g = make_resident(self)
+            g.m = {'originalConfig': str(cfg), 'originalHash': hashlib.sha256(cfg.read_bytes()).hexdigest(), 'tun': 'utun1024', 'apps': []}
+            g.state = {'phase': 'PAUSED'}
+            g.learner = None
+            g.baseline_unchanged = Mock()
+            with patch('resident.system_dns_no_third_party_vpn', side_effect=ValueError('系统 DNS 正被 Tailscale 接管（100.100.100.100）')):
+                g.check_start_readiness()
+            self.assertIn('Tailscale', g.state['startBlocked'])
 if __name__=='__main__':unittest.main()

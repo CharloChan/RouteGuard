@@ -458,6 +458,48 @@ def system_proxy_off_lan():
         for host in values.get(kind+'Proxy',[]) or ['']:
             if not loopback(host):raise RuntimeError(f'系统 {kind} 代理指向非本机地址 {host or "（未设置）"}，会绕过固定链路')
 
+_CGNAT_DNS_NET=ipaddress.IPv4Network('100.64.0.0/10')
+
+def system_dns_no_third_party_vpn(tun=None):
+    """Detect when a third-party VPN (e.g. Tailscale MagicDNS 100.100.100.100) has hijacked
+    macOS primary DNS resolver #1, which would be blocked by PF and break protected apps."""
+    out=cmd(['/usr/sbin/scutil','--dns'],timeout=3,check=False).stdout
+    if not out:return
+    global_section=out.split('DNS configuration (for scoped queries)',1)[0]
+    blocks=re.split(r'\n(?=resolver #\d+\b)',global_section)
+    for block in blocks:
+        if not re.match(r'^\s*resolver #\d+\b',block):continue
+        # Scoped domain resolvers (e.g. local/mdns or split *.ts.net) do not hijack default DNS.
+        if re.search(r'^\s*domain\s*:',block,re.M):continue
+        if_match=re.search(r'^\s*if_index\s*:\s*\d+\s*\(([^)]+)\)',block,re.M)
+        if_name=if_match.group(1).strip() if if_match else ''
+        nameservers=[m.group(1).strip() for m in re.finditer(r'^\s*nameserver\[\d+\]\s*:\s*(\S+)',block,re.M)]
+        for ns in nameservers:
+            if ns=='100.100.100.100':
+                raise ValueError(
+                    '系统 DNS 正被 Tailscale 接管（100.100.100.100），会导致受保护应用无法解析域名；'
+                    '请关闭 Tailscale 的「Use Tailscale DNS」（或执行 tailscale set --accept-dns=false）'
+                )
+        if if_name.startswith('utun') and tun and if_name!=tun:
+            ns_label=nameservers[0] if nameservers else '未知 DNS'
+            raise ValueError(
+                f'系统 DNS 正被第三方 VPN 网卡（{if_name} / {ns_label}）接管，与 {tun} 冲突；'
+                '请关闭该 VPN 的系统 DNS 接管功能'
+            )
+        for ns in nameservers:
+            try:ip=ipaddress.IPv4Address(ns)
+            except ValueError:continue
+            if ip in _CGNAT_DNS_NET:
+                route_out=cmd(['/sbin/route','-n','get',ns],timeout=3,check=False).stdout
+                rm=re.search(r'^\s*interface:\s*(\S+)',route_out,re.M)
+                rif=rm.group(1).strip() if rm else ''
+                if rif.startswith('utun') and (not tun or rif!=tun):
+                    raise ValueError(
+                        f'系统 DNS（{ns}）正路由至第三方 VPN 网卡 {rif}，与 {tun or "代理 TUN"} 冲突；'
+                        '请关闭该 VPN 的系统 DNS 接管功能'
+                    )
+        break
+
 def dhcp_rules(policy):
     """RFC 2131 bootstrap replies across private/CGNAT networks; static IP returns empty rules."""
     iface=policy['interface'];network=ipaddress.IPv4Network(policy['network'])

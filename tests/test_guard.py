@@ -185,4 +185,58 @@ class GuardTests(unittest.TestCase):
             def command(args,*a,**k):calls.append(args);return type('Result',(),{'stdout':''})()
             with patch('guardlib.cmd',side_effect=command):fw.release()
             self.assertIn([g.PF,'-X','123'],calls);self.assertFalse(any('-d' in x for x in calls));self.assertFalse(fw.state.exists())
+    def test_system_dns_no_third_party_vpn_allows_clash_and_scoped_resolvers(self):
+        normal_dns = (
+            'DNS configuration\n\n'
+            'resolver #1\n'
+            '  nameserver[0] : 198.18.0.2\n'
+            '  flags    : Request A records\n'
+            '  reach    : 0x00000002 (Reachable)\n\n'
+            'resolver #2\n'
+            '  domain   : tail83a568.ts.net\n'
+            '  nameserver[0] : 100.100.100.100\n'
+            '  flags    : Request A records\n'
+        )
+        with patch('guardlib.cmd', return_value=type('R', (), {'stdout': normal_dns})()) as m_cmd:
+            g.system_dns_no_third_party_vpn('utun1024')
+        m_cmd.assert_called_once()
+
+    def test_system_dns_no_third_party_vpn_catches_tailscale_magicdns_hijack(self):
+        hijacked_dns = (
+            'DNS configuration\n\n'
+            'resolver #1\n'
+            '  search domain[0] : tail83a568.ts.net\n'
+            '  nameserver[0] : 100.100.100.100\n'
+            '  flags    : Request A records\n'
+            '  reach    : 0x00000002 (Reachable)\n'
+        )
+        with patch('guardlib.cmd', return_value=type('R', (), {'stdout': hijacked_dns})()):
+            with self.assertRaisesRegex(ValueError, 'Tailscale.*100\\.100\\.100\\.100'):
+                g.system_dns_no_third_party_vpn('utun1024')
+
+    def test_system_dns_no_third_party_vpn_catches_other_vpn_utun_dns(self):
+        vpn_dns = (
+            'DNS configuration\n\n'
+            'resolver #1\n'
+            '  nameserver[0] : 10.64.0.1\n'
+            '  if_index : 22 (utun6)\n'
+            '  flags    : Request A records\n'
+        )
+        with patch('guardlib.cmd', return_value=type('R', (), {'stdout': vpn_dns})()):
+            with self.assertRaisesRegex(ValueError, '第三方 VPN 网卡（utun6 / 10\\.64\\.0\\.1）'):
+                g.system_dns_no_third_party_vpn('utun1024')
+
+        cgnat_dns = (
+            'DNS configuration\n\n'
+            'resolver #1\n'
+            '  nameserver[0] : 100.64.0.2\n'
+            '  flags    : Request A records\n'
+        )
+        def fake_cmd(args, **kwargs):
+            if args[:2] == ['/usr/sbin/scutil', '--dns']:
+                return type('R', (), {'stdout': cgnat_dns})()
+            return type('R', (), {'stdout': '   route to: 100.64.0.2\n  interface: utun8\n'})()
+        with patch('guardlib.cmd', side_effect=fake_cmd):
+            with self.assertRaisesRegex(ValueError, '第三方 VPN 网卡 utun8'):
+                g.system_dns_no_third_party_vpn('utun1024')
 if __name__=='__main__':unittest.main()

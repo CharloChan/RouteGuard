@@ -1,5 +1,15 @@
 # 更新日志（Changelog）
 
+## v1.0.5（2026-12-23）
+
+第三方 VPN DNS 接管冲突即时检测与可读提示版本（后台修订 REV 59）：
+
+### 诊断与防冲突增强
+- **即时捕获第三方 VPN 抢占系统 DNS（如 Tailscale MagicDNS `100.100.100.100`）**：
+  - 新增 `system_dns_no_third_party_vpn()` 检测 macOS 全局主解析器（`scutil --dns` `resolver #1`）是否被 Tailscale（`100.100.100.100`）或其他非当前代理 TUN 的第三方 VPN 网卡接管（不影响分域名 `domain:` 局部解析器与正常 Clash DNS）；
+  - **待命阶段**即通过 `startBlocked` 提前给出明确中文原因与关闭指引，避免启用后受保护应用因 PF 阻断第三方 `utun` 而静默转圈加载失败；
+  - **保护期间**依托 `NetworkWatcher`（`State:/Network/Global/DNS` 事件监听）在 10 ms 级即时捕获外部 VPN 静默开启 DNS 接管，并在「物理网络与 DHCP」检查项直接指出原因。
+
 ## v1.0.4（2026-12-23）
 
 唤醒复检可靠性、断网手动暂停体验与稳态出口探测降频优化版本（后台修订 REV 58，零泄漏安全边界完全不变）：

@@ -58,6 +58,7 @@ from guardlib import (
     exit_verdict,
     physical_network,
     processes,
+    system_dns_no_third_party_vpn,
     system_proxy_off_lan,
     protected_processes,
     stop_protected_apps,
@@ -79,7 +80,7 @@ from redact import redact_data
 from self_profile import SelfProfile
 
 _REAL_SLEEP = time.sleep
-BACKEND_REVISION = 58
+BACKEND_REVISION = 59
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 3.0
 STATUS_CACHE_INTERVAL = 1.0
@@ -1017,6 +1018,7 @@ class Resident(Guard):
             if need_align:
                 self.align_saved_configuration()
             self.baseline_unchanged()
+            system_dns_no_third_party_vpn(self.m.get('tun'))
         except (ValueError, OSError) as error:
             self.state['startBlocked'] = str(error)
         else:
@@ -1290,6 +1292,7 @@ class Resident(Guard):
                     raise EnvironmentChange(str(error)) from error
                 if policy != self.fw.maintenance:
                     raise EnvironmentChange('物理网络或 DHCP 服务器已变化，保持冻结并重新复检')
+                system_dns_no_third_party_vpn(self.m.get('tun'))
 
             self.checked('network', network_check, '物理网络与当前 DHCP 维护规则一致')
             self.last_network_check = now
