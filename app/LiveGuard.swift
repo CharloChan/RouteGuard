@@ -185,6 +185,7 @@ struct LiveSnapshot: Decodable, Sendable, Equatable {
     var learnedDomains: [String: [String]]?
     var learningError: String?
     var keepAwake: Bool?
+    var allowMeshLan: Bool?
     var presets: [RoutePreset]?
     var faultHistoryCount: Int?
     var leaks: LeakEvidence?
@@ -623,7 +624,7 @@ final class InputActivityMonitor: @unchecked Sendable {
     var busy: Bool { operation != nil }
     var phase: String { connected ? snapshot?.phase ?? "UNKNOWN" : "UNAVAILABLE" }
     /// The backend built from the same source as this app; `tests/test_preflight.py` keeps it equal to the daemon's.
-    static let backendRevision = 60
+    static let backendRevision = 61
     /// Any revision of this backend: enough to pause it safely and to show its state.
     var supported: Bool { connected && snapshot?.recoveryRevision != nil }
     /// App and backend are installed together, so one revision match covers every capability.
@@ -989,7 +990,7 @@ final class InputActivityMonitor: @unchecked Sendable {
         guard [
             "arm", "pause", "recheck",
             "configuration-catalog", "configuration-probe", "configuration-commit", "configuration-cancel",
-            "set-idle-exit", "set-keep-awake", "set-cooldown-seconds", "preset-save", "preset-delete",
+            "set-idle-exit", "set-keep-awake", "set-allow-mesh-lan", "set-cooldown-seconds", "preset-save", "preset-delete",
             "domain-remove", "domain-clear", "proxy-select",
         ].contains(action) else { return }
         if action == "arm" && !canArm { error = "请先保存或撤销修改，并确认后台可用。"; return }
@@ -1015,7 +1016,7 @@ final class InputActivityMonitor: @unchecked Sendable {
                 operation = nil
                 receive(value)
                 if let rawErr = value.error, !rawErr.isEmpty {
-                    if action == "set-cooldown-seconds" && rawErr.contains("unexpected request parameters") {
+                    if (action == "set-cooldown-seconds" || action == "set-allow-mesh-lan") && (rawErr.contains("unexpected request parameters") || rawErr.contains("unsupported action")) {
                         error = "本机后台版本待更新，请点击「更新后台」后生效"
                     } else {
                         error = rawErr
@@ -1034,6 +1035,9 @@ final class InputActivityMonitor: @unchecked Sendable {
                     if action == "proxy-select" { notice = "已切换对接代理核心"; showToast("已切换对接代理核心") }
                     if action == "set-keep-awake" {
                         showToast(value.keepAwake == true ? "已开启保护中防休眠" : "已关闭保护中防休眠")
+                    }
+                    if action == "set-allow-mesh-lan" {
+                        showToast(value.allowMeshLan == true ? "已允许 Tailscale 组网内网（100.64.0.0/10）" : "已关闭 Tailscale 组网内网放行")
                     }
                     if action == "set-cooldown-seconds", let sec = value.cooldownSeconds {
                         showToast("故障冷却时长已设为 \(sec) 秒")
@@ -1094,6 +1098,10 @@ final class InputActivityMonitor: @unchecked Sendable {
     func setKeepAwake(_ enabled: Bool) {
         guard connected else { return }
         perform("set-keep-awake", parameters: ["enabled": enabled])
+    }
+    func setAllowMeshLan(_ enabled: Bool) {
+        guard connected else { return }
+        perform("set-allow-mesh-lan", parameters: ["enabled": enabled])
     }
     func setCooldownSeconds(_ seconds: Int) {
         guard connected else { return }
@@ -1373,6 +1381,7 @@ func eventName(_ name: String) -> String {
         "COOLDOWN_SECONDS_UPDATED":"已更新冷却时长",
         "IDLE_EXIT_UPDATED":"已更新闲置自动退出",
         "KEEP_AWAKE_UPDATED":"已更新保护中防休眠设置",
+        "ALLOW_MESH_LAN_UPDATED":"已更新 Tailscale 组网内网放行设置",
         "COMPANION_RULES_REFRESHED":"已刷新辅助程序规则",
         "APP_UPDATED_ON_STOP_REPREPARED":"检测到应用退出时更新，已重新核验并更新拦截规则",
         "DOMAIN_REMOVED":"已移除单条已学网域",

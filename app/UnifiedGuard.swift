@@ -3455,6 +3455,21 @@ struct UnifiedSettingsBody: View {
                                         disabled: !live.connected || live.showsBusy
                                     )
                                 }
+                                HairlineDivider()
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("允许 Tailscale 组网内网").font(.callout)
+                                        Text("仅放行 100.64.0.0/10 互访，严禁 DNS 与出口节点").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                    TealToggleSwitch(
+                                        isOn: Binding(
+                                            get: { live.snapshot?.allowMeshLan ?? false },
+                                            set: { live.setAllowMeshLan($0) }
+                                        ),
+                                        disabled: !live.connected || live.showsBusy
+                                    )
+                                }
                             }
                         }
                         ProxyClientSelectorCard(live: live)
@@ -4258,6 +4273,10 @@ struct CommandPaletteDrawerBody: View {
             let ka = live.snapshot?.keepAwake == true
             list.append(PaletteCommand(id: "awake", title: ka ? "关闭保护中防休眠" : "开启保护中防休眠", keywords: "休眠 清醒", symbol: ka ? "moon" : "bolt.fill", badge: ka ? "开" : "关") {
                 live.setKeepAwake(!ka); onClose()
+            })
+            let mesh = live.snapshot?.allowMeshLan == true
+            list.append(PaletteCommand(id: "mesh-lan", title: mesh ? "关闭 Tailscale 组网内网放行" : "允许 Tailscale 组网内网放行", keywords: "Tailscale 组网 内网 SSH 100.64", symbol: "network", badge: mesh ? "开" : "关") {
+                live.setAllowMeshLan(!mesh); onClose()
             })
         }
         list.append(PaletteCommand(id: "map", title: mapMode == "globe" ? "切换至暗夜平面地图" : "切换至 3D 地球视图", keywords: "地图 地球 平面", symbol: mapMode == "globe" ? "map" : "globe.americas", badge: mapMode == "globe" ? "平面" : "3D") {

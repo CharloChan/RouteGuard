@@ -80,7 +80,7 @@ from redact import redact_data
 from self_profile import SelfProfile
 
 _REAL_SLEEP = time.sleep
-BACKEND_REVISION = 60
+BACKEND_REVISION = 61
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 3.0
 STATUS_CACHE_INTERVAL = 1.0
@@ -248,6 +248,7 @@ class Resident(Guard):
         self.cooldown.duration = self.cooldown_seconds
         self.keep_awake = self._load_keep_awake()
         self._keep_awake_proc = None
+        self.allow_mesh_lan = self._load_allow_mesh_lan()
         self.presets = self._load_presets()
         self.fault_history = self._load_fault_history()
         self.learner = DomainLearner(BASE / 'learned-domains.json')
@@ -354,6 +355,44 @@ class Resident(Guard):
         data['keepAwake'] = enabled
         atomic(settings_path, data)
         self._sync_keep_awake()
+
+    def _load_allow_mesh_lan(self):
+        settings_path = BASE / 'settings.json'
+        if settings_path.exists():
+            try:
+                return bool(json.loads(settings_path.read_text()).get('allowMeshLan', False))
+            except (OSError, ValueError, TypeError):
+                pass
+        return False
+
+    def _current_fence_rules(self):
+        if getattr(self, 'allow_mesh_lan', False):
+            return fence_rules(self.m, self.fw.maintenance, allow_mesh_lan=True)
+        return fence_rules(self.m, self.fw.maintenance)
+
+    def _save_allow_mesh_lan(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError('无效的组网内网放行选项')
+        previous = bool(getattr(self, 'allow_mesh_lan', False))
+        self.allow_mesh_lan = enabled
+        if self.state.get('phase') == 'GUARDED' and self.m:
+            try:
+                with transition():
+                    self.check_power_interlock()
+                    self.fw.load(self._current_fence_rules())
+                    write_lease()
+            except Exception:
+                self.allow_mesh_lan = previous
+                raise
+        settings_path = BASE / 'settings.json'
+        data = {}
+        if settings_path.exists():
+            try:
+                data = json.loads(settings_path.read_text())
+            except (OSError, ValueError):
+                data = {}
+        data['allowMeshLan'] = enabled
+        atomic(settings_path, data)
 
     def _sync_keep_awake(self, force_off=False):
         """Hold a lightweight `caffeinate -i -w <pid>` idle-sleep assertion ONLY while GUARDED and enabled."""
@@ -489,6 +528,7 @@ class Resident(Guard):
             'idleExitMinutes': self.idle_exit_minutes,
             'idleSource': 'input-monitor' if self._input_monitor_active(continuous()) else 'system-hid',
             'keepAwake': bool(self.keep_awake),
+            'allowMeshLan': bool(getattr(self, 'allow_mesh_lan', False)),
             'presets': list(self.presets),
             'faultHistoryCount': len(self.fault_history),
             'checks': self.health.export(self.state['phase']),
@@ -953,7 +993,7 @@ class Resident(Guard):
             with transition():
                 (BASE / 'armed').touch(mode=0o600)
                 self.check_power_interlock()
-                self.fw.load(fence_rules(self.m, self.fw.maintenance))
+                self.fw.load(self._current_fence_rules())
                 write_lease()
 
             self._check_pause_requested()
@@ -1434,7 +1474,7 @@ class Resident(Guard):
         with transition():
             (RUN / 'sleep-trip').unlink(missing_ok=True)
             (RUN / 'wake-at').unlink(missing_ok=True)
-            self.fw.load(fence_rules(self.m, self.fw.maintenance))
+            self.fw.load(self._current_fence_rules())
             write_lease()
         self.check_structure(force=True)
         self._check_pause_requested()
@@ -1590,6 +1630,12 @@ class Resident(Guard):
                 raise ValueError('unexpected request parameters')
             self._save_keep_awake(obj['enabled'])
             self.emit('KEEP_AWAKE_UPDATED', enabled=self.keep_awake)
+            return self.status()
+        if name == 'set-allow-mesh-lan':
+            if set(obj) != {'action', 'enabled'}:
+                raise ValueError('unexpected request parameters')
+            self._save_allow_mesh_lan(obj['enabled'])
+            self.emit('ALLOW_MESH_LAN_UPDATED', enabled=self.allow_mesh_lan)
             return self.status()
         if name == 'set-cooldown-seconds':
             if set(obj) != {'action', 'seconds'}:

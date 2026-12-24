@@ -50,6 +50,60 @@ class LanRuleTests(unittest.TestCase):
             self.assertNotIn('syntax error', result.stderr)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_mesh_lan_rules_allow_only_cgnat_peer_ipv4_and_block_dns_and_physical_egress(self):
+        self.assertNotIn('GUARD_MESH', g.fence_rules(M, LAN))
+        rules = g.fence_rules(M, LAN, allow_mesh_lan=True)
+        lines = rules.splitlines()
+        labels = [line.rsplit('label ', 1)[1] for line in lines]
+        self.assertEqual(
+            labels,
+            ['"GUARD_UID0_OUT"', '"GUARD_UID0_OUT"', '"GUARD_LAN_DNS"', '"GUARD_LAN"', '"GUARD_LAN"', '"GUARD_P2P"', '"GUARD_TUN"', '"GUARD_MESH_DNS"', '"GUARD_MESH"', '"GUARD_MESH"', '"GUARD_BLOCK"'],
+        )
+        mesh_dns = lines[7]
+        self.assertIn('block drop quick on ! en0 inet proto { tcp, udp } to 100.64.0.0/10 port { 53, 853 }', mesh_dns)
+        self.assertIn('pass out quick on ! en0 inet from 100.64.0.0/10 to 100.64.0.0/10 keep state', lines[8])
+        self.assertIn('pass in quick on ! en0 inet from 100.64.0.0/10 to 100.64.0.0/10 keep state', lines[9])
+        self.assertNotIn('inet6', rules)
+        self.assertNotIn('GUARD_MESH', g.BLOCK)
+
+    @unittest.skipUnless(shutil.which('pfctl') or Path('/sbin/pfctl').exists(), 'pfctl not available')
+    def test_mesh_lan_rules_parse_with_pfctl_without_loading(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'fence-mesh.pf'
+            path.write_text(g.dhcp_rules(LAN) + g.fence_rules(M, LAN, allow_mesh_lan=True))
+            result = subprocess.run(['/sbin/pfctl', '-n', '-f', str(path)], capture_output=True, text=True)
+            self.assertNotIn('syntax error', result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_set_allow_mesh_lan_persists_and_reloads_pf_when_guarded(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            r = make_resident(self)
+            r.m = dict(M)
+            r.fw = Mock(maintenance=dict(LAN))
+            r.check_power_interlock = Mock()
+            r.emit = Mock()
+            with patch('resident.BASE', base), patch('resident.transition'), patch('resident.write_lease') as wl:
+                r.state['phase'] = 'PAUSED'
+                st = r.action({'action': 'set-allow-mesh-lan', 'enabled': True})
+                self.assertTrue(st['allowMeshLan'])
+                r.fw.load.assert_not_called()
+                self.assertTrue(r._load_allow_mesh_lan())
+
+                r.state['phase'] = 'GUARDED'
+                st2 = r.action({'action': 'set-allow-mesh-lan', 'enabled': False})
+                self.assertFalse(st2['allowMeshLan'])
+                r.fw.load.assert_called_once()
+                self.assertNotIn('GUARD_MESH', r.fw.load.call_args.args[0])
+                wl.assert_called_once()
+
+                r.fw.load.reset_mock()
+                st3 = r.action({'action': 'set-allow-mesh-lan', 'enabled': True})
+                self.assertTrue(st3['allowMeshLan'])
+                r.fw.load.assert_called_once()
+                self.assertIn('GUARD_MESH_DNS', r.fw.load.call_args.args[0])
+                self.assertIn('GUARD_MESH', r.fw.load.call_args.args[0])
+
 
 class SystemProxyTests(unittest.TestCase):
     def scutil(self, text):

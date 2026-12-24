@@ -457,9 +457,15 @@ class Guard:
 
         with transition():
             self.check_power_interlock()
+            allow_mesh = bool(getattr(self, 'allow_mesh_lan', False))
+            expected_fence = (
+                fence_rules(self.m, self.fw.maintenance, allow_mesh_lan=True)
+                if allow_mesh
+                else fence_rules(self.m, self.fw.maintenance)
+            )
             self.checked(
                 'firewall',
-                lambda: require(self.fw.healthy(fence_rules(self.m, self.fw.maintenance)), 'PF disabled or rules missing'),
+                lambda: require(self.fw.healthy(expected_fence), 'PF disabled or rules missing'),
                 'UID 物理锁规则存在（普通用户禁直出物理口，保留 Clash 分流）',
             )
         self.checked(

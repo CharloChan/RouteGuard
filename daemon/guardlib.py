@@ -426,7 +426,16 @@ def lan_rules(iface,policy):
             f'pass in quick on {iface} inet from {network} to {{ ({iface}), 224.0.0.0/4, 255.255.255.255 }} keep state label "GUARD_LAN"\n'
             'pass quick on { awdl0, llw0 } all label "GUARD_P2P"\n')
 
-def fence_rules(m,lan=None):
+def mesh_lan_rules(iface):
+    """Allow peer-to-peer IPv4 mesh overlay traffic strictly within RFC 6598 CGNAT
+    (100.64.0.0/10, e.g. Tailscale) on non-physical interfaces while keeping DNS
+    (53/853), IPv6, Exit Nodes, Subnet Routers, and all public IPs blocked."""
+    if not re.fullmatch(r'en\d+',iface):raise ValueError('invalid mesh exclusion interface')
+    return (f'block drop quick on ! {iface} inet proto {{ tcp, udp }} to 100.64.0.0/10 port {{ 53, 853 }} label "GUARD_MESH_DNS"\n'
+            f'pass out quick on ! {iface} inet from 100.64.0.0/10 to 100.64.0.0/10 keep state label "GUARD_MESH"\n'
+            f'pass in quick on ! {iface} inet from 100.64.0.0/10 to 100.64.0.0/10 keep state label "GUARD_MESH"\n')
+
+def fence_rules(m,lan=None,allow_mesh_lan=False):
     ipaddress.IPv4Address(m['frontIP']);port=int(m['frontPort']);iface=m['interface'];tun=m['tun']
     if not re.fullmatch(r'en\d+',iface) or not re.fullmatch(r'utun\d+',tun) or not 1<=port<=65535:raise ValueError('invalid fence inputs')
     transport=m.get('frontTransport','tcp')
@@ -435,6 +444,7 @@ def fence_rules(m,lan=None):
             f'pass out quick on {iface} inet proto {{ udp, icmp }} from ({iface}) to any user 0 keep state label "GUARD_UID0_OUT"\n'
             +(lan_rules(iface,lan) if lan else '')+
             f'pass quick on {tun} inet all no state label "GUARD_TUN"\n'
+            +(mesh_lan_rules(iface) if allow_mesh_lan else '')+
             'block drop quick on ! lo0 all label "GUARD_BLOCK"\n')
 
 def system_proxy_off_lan():
@@ -667,8 +677,9 @@ class Firewall:
         actual=cmd([PF,'-a',ANCHOR,'-sr']).stdout
         if self.maintenance and self.maintenance.get('server') and not all(x in actual for x in ('GUARD_DHCP_DISCOVER','GUARD_DHCP_RENEW','GUARD_DHCP_REPLY')):return False
         if rules!=BLOCK and self.state.exists() and hashlib.sha256(actual.encode()).hexdigest()!=json.loads(self.state.read_text()).get('ruleHash'):return False
-        if rules==BLOCK:return 'GUARD_BLOCK' in actual and 'GUARD_UID0_OUT' in actual and 'GUARD_TUN' not in actual
-        return 'GUARD_BLOCK' in actual and 'GUARD_UID0_OUT' in actual and ('GUARD_TUN' in actual if rules else True)
+        if rules==BLOCK:return 'GUARD_BLOCK' in actual and 'GUARD_UID0_OUT' in actual and 'GUARD_TUN' not in actual and 'GUARD_MESH' not in actual
+        mesh_ok=True if not (rules and 'GUARD_MESH' in rules) else ('GUARD_MESH_DNS' in actual and 'GUARD_MESH' in actual)
+        return 'GUARD_BLOCK' in actual and 'GUARD_UID0_OUT' in actual and ('GUARD_TUN' in actual if rules else True) and mesh_ok
     def release(self):
         if not self.state.exists():return
         cmd([PF,'-a',ANCHOR,'-f','-'],'')

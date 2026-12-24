@@ -26,7 +26,7 @@ actor TestSender {
             for _ in 0..<200 { if !store.busy { return }; try await Task.sleep(nanoseconds: 10_000_000) }
             fatalError("operation did not settle")
         }
-        let json = #"{"phase":"PAUSED","recoveryRevision":60,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
+        let json = #"{"phase":"PAUSED","recoveryRevision":61,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
         let base = try JSONDecoder().decode(LiveSnapshot.self, from: Data(json.utf8))
         let s = LiveStore(autoRefresh: false); s.receive(base)
         check(s.dailyReady && s.canArm && s.canProbe, "installed closed Chrome can start")
@@ -178,6 +178,19 @@ actor TestSender {
         kaStore.setKeepAwake(true)
         try? await Task.sleep(nanoseconds: 50_000_000)
         check(kaBox.actions == ["set-keep-awake"] && kaStore.snapshot?.keepAwake == true, "setKeepAwake dispatches IPC and updates snapshot")
+
+        // Tailscale / CGNAT mesh LAN toggle IPC dispatch
+        let meshBox = ActionBox()
+        let meshStore = LiveStore(autoRefresh: false, send: { action, _ in
+            meshBox.actions.append(action)
+            var updated = base
+            updated.allowMeshLan = true
+            return updated
+        })
+        meshStore.receive(base)
+        meshStore.setAllowMeshLan(true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        check(meshBox.actions == ["set-allow-mesh-lan"] && meshStore.snapshot?.allowMeshLan == true, "setAllowMeshLan dispatches IPC and updates snapshot")
 
         // Idle input filter: synthetic events are only constructed, never posted.
         // Headless macOS CI runners without WindowServer return nil from CGEvent constructors; skip cleanly there.
