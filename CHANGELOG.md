@@ -1,5 +1,29 @@
 # 更新日志（Changelog）
 
+## v1.0.3（2026-12-23）
+
+Liquid Glass 界面升级、功耗/SSD 写放大优化、大体积二进制与 Reality 后量子参数兼容性修复版本（后台修订 REV 57）：
+
+### 协议与兼容性修复
+- **支持 VLESS Reality 后量子密钥交换参数 `support-x25519mlkem768`**：在选点与链路构建共用同一套 `reality-opts` 白名单校验，放行布尔值 `support-x25519mlkem768` 并严格拦截非法类型或未支持字段，同时在 `daily_capabilities()` 暴露 `realityOptionKeys`。
+
+### 后台稳定性、功耗与启动优化
+- **消除待机 CPU 与 SSD 写放大**：
+  - 界面状态脉冲改用原生 `CALayer` 并配合窗口遮挡监测（`WindowOcclusionObserver`），待机/收起后界面 CPU 降至 `0%`；节流 `ORDINARY_LOCKED` 后台轮询，降低空闲后台开销；
+  - `SleepFence` 租约续期改为固定 24 字节原位 `os.pwrite` 且仅在围栏阶段写入，消除每日 GB 级 SSD 写放大；
+  - 直连泄漏探针改用当前 Python 解释器与纯 Socket 探测，减少子进程与 `xcrun` shim 开销。
+- **修复大体积二进制超时与无故误触发**：
+  - 对超大 Mach-O 二进制（> 128 MB，如 300+ MB `claude` 副本）自动按体积单文件拆批执行 `santactl fileinfo`（25s 超时、有效规则核验周期 600s）；
+  - `codesign --verify` 超时放宽至 30s 并支持超时单次重试（真实签名失败不重试），清单校验预算提升至 120s；
+  - `stop_protected_apps` 强制按主进程优先顺序执行，避免 Electron GPU Helper 先于主进程退出导致 macOS CrashReporter `SIGTRAP` 崩溃弹窗。
+- **启动提速、高负载 Chrome 自检与升级竞态修复**：
+  - 伴随二进制扫描改用 `os.scandir` 并跳过 `.noindex` 及 Chromium/Electron 缓存目录（如 `Cache.noindex`），显著缩短启用前扫描耗时；
+  - 独立隔离无头 Chrome 冷启动超时从 15s 放宽至 30s，高负载渲染或编译场景下仍可稳定通过；
+  - 修复 `upgrade_resident.py` 中 `launchctl bootout` 后异步卸载未完成即执行 `bootstrap` 的竞态，增加卸载轮询等待、瞬态失败退避重试与未变更 plist 跳过重写。
+
+### 界面体验升级
+- **Liquid Glass Metal 渲染引擎与过渡统一**：新增 `LiquidGlassEngine`（折射透镜、Fresnel 边缘高光、弹窗/光扫效果），统一抽屉、弹窗与 Toast 状态机，修复 3D 地球悬停准星与首轮飞机位置对齐。
+
 ## v1.0.2（2026-12-06）
 
 高负载稳定性与跨境抖动容错修复版本（不降低任何安全边界）：
