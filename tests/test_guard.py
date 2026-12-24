@@ -197,9 +197,12 @@ class GuardTests(unittest.TestCase):
             '  nameserver[0] : 100.100.100.100\n'
             '  flags    : Request A records\n'
         )
-        with patch('guardlib.cmd', return_value=type('R', (), {'stdout': normal_dns})()) as m_cmd:
+        def fake_cmd(args, **kwargs):
+            if args[:2] == ['/usr/sbin/scutil', '--dns']:
+                return type('R', (), {'stdout': normal_dns})()
+            return type('R', (), {'stdout': '   route to: 198.18.0.2\n  interface: utun1024\n'})()
+        with patch('guardlib.cmd', side_effect=fake_cmd):
             g.system_dns_no_third_party_vpn('utun1024')
-        m_cmd.assert_called_once()
 
     def test_system_dns_no_third_party_vpn_catches_tailscale_magicdns_hijack(self):
         hijacked_dns = (
@@ -226,17 +229,17 @@ class GuardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '第三方 VPN 网卡（utun6 / 10\\.64\\.0\\.1）'):
                 g.system_dns_no_third_party_vpn('utun1024')
 
-        cgnat_dns = (
-            'DNS configuration\n\n'
-            'resolver #1\n'
-            '  nameserver[0] : 100.64.0.2\n'
-            '  flags    : Request A records\n'
-        )
-        def fake_cmd(args, **kwargs):
-            if args[:2] == ['/usr/sbin/scutil', '--dns']:
-                return type('R', (), {'stdout': cgnat_dns})()
-            return type('R', (), {'stdout': '   route to: 100.64.0.2\n  interface: utun8\n'})()
-        with patch('guardlib.cmd', side_effect=fake_cmd):
-            with self.assertRaisesRegex(ValueError, '第三方 VPN 网卡 utun8'):
-                g.system_dns_no_third_party_vpn('utun1024')
+        # Any IP range (RFC1918 10.x, CGNAT 100.64.x, 198.19.x, or IPv6 ULA) routed to another utun is caught.
+        for ns, rif in (('10.64.0.1', 'utun7'), ('100.64.0.2', 'utun8'), ('198.19.0.2', 'utun9'), ('fd7a:115c:a1e0::53', 'utun6')):
+            with self.subTest(ns=ns, rif=rif):
+                dns_out = f'DNS configuration\n\nresolver #1\n  nameserver[0] : {ns}\n  flags    : Request A records\n'
+                def fake_cmd(args, _dns=dns_out, _ns=ns, _rif=rif, **kwargs):
+                    if args[:2] == ['/usr/sbin/scutil', '--dns']:
+                        return type('R', (), {'stdout': _dns})()
+                    expected = ['/sbin/route', '-n', 'get', '-inet6', _ns] if ':' in _ns else ['/sbin/route', '-n', 'get', _ns]
+                    self.assertEqual(args, expected)
+                    return type('R', (), {'stdout': f'   route to: {_ns}\n  interface: {_rif}\n'})()
+                with patch('guardlib.cmd', side_effect=fake_cmd):
+                    with self.assertRaisesRegex(ValueError, f'第三方 VPN 网卡 {rif}'):
+                        g.system_dns_no_third_party_vpn('utun1024')
 if __name__=='__main__':unittest.main()

@@ -136,7 +136,7 @@ class PausedReadinessTests(RebaseFixture):
 
     def check(self, r):
         saved = []
-        with patch('resident.atomic', side_effect=lambda path, value: saved.append(copy.deepcopy(value))), patch('resident.LaunchGate'):
+        with patch('resident.atomic', side_effect=lambda path, value: saved.append(copy.deepcopy(value))), patch('resident.LaunchGate'), patch('resident.system_dns_no_third_party_vpn'):
             r.check_start_readiness()
         return saved
 

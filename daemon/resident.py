@@ -80,7 +80,7 @@ from redact import redact_data
 from self_profile import SelfProfile
 
 _REAL_SLEEP = time.sleep
-BACKEND_REVISION = 59
+BACKEND_REVISION = 60
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 3.0
 STATUS_CACHE_INTERVAL = 1.0

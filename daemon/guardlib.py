@@ -458,11 +458,9 @@ def system_proxy_off_lan():
         for host in values.get(kind+'Proxy',[]) or ['']:
             if not loopback(host):raise RuntimeError(f'系统 {kind} 代理指向非本机地址 {host or "（未设置）"}，会绕过固定链路')
 
-_CGNAT_DNS_NET=ipaddress.IPv4Network('100.64.0.0/10')
-
 def system_dns_no_third_party_vpn(tun=None):
-    """Detect when a third-party VPN (e.g. Tailscale MagicDNS 100.100.100.100) has hijacked
-    macOS primary DNS resolver #1, which would be blocked by PF and break protected apps."""
+    """Detect when any third-party VPN (Tailscale MagicDNS 100.100.100.100, WireGuard, WARP,
+    or another proxy TUN on any IPv4/IPv6 range) has hijacked macOS primary DNS resolver #1."""
     out=cmd(['/usr/sbin/scutil','--dns'],timeout=3,check=False).stdout
     if not out:return
     global_section=out.split('DNS configuration (for scoped queries)',1)[0]
@@ -486,16 +484,18 @@ def system_dns_no_third_party_vpn(tun=None):
                 f'系统 DNS 正被第三方 VPN 网卡（{if_name} / {ns_label}）接管，与 {tun} 冲突；'
                 '请关闭该 VPN 的系统 DNS 接管功能'
             )
-        for ns in nameservers:
-            try:ip=ipaddress.IPv4Address(ns)
-            except ValueError:continue
-            if ip in _CGNAT_DNS_NET:
-                route_out=cmd(['/sbin/route','-n','get',ns],timeout=3,check=False).stdout
+        if tun:
+            for ns in nameservers:
+                try:ip=ipaddress.ip_address(ns)
+                except ValueError:continue
+                if ip.is_loopback:continue
+                route_args=['/sbin/route','-n','get']+( ['-inet6'] if ip.version==6 else [] )+[ns]
+                route_out=cmd(route_args,timeout=3,check=False).stdout
                 rm=re.search(r'^\s*interface:\s*(\S+)',route_out,re.M)
                 rif=rm.group(1).strip() if rm else ''
-                if rif.startswith('utun') and (not tun or rif!=tun):
+                if rif.startswith('utun') and rif!=tun:
                     raise ValueError(
-                        f'系统 DNS（{ns}）正路由至第三方 VPN 网卡 {rif}，与 {tun or "代理 TUN"} 冲突；'
+                        f'系统 DNS（{ns}）正路由至第三方 VPN 网卡 {rif}，与 {tun} 冲突；'
                         '请关闭该 VPN 的系统 DNS 接管功能'
                     )
         break
