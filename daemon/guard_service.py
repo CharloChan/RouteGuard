@@ -48,6 +48,26 @@ from ipv4_gateway import Gateway
 EVENT_LOG_MAX_BYTES = 5 * 1024 * 1024
 STATUS_PID_REFRESH = 5.0
 EVENT_LOG_BACKUPS = 3
+EXIT_PROBE_TIMEOUT = 8
+_MAIN_CORE_NAMES = frozenset({'verge-mihomo', 'mihomo', 'clash', 'clash-meta', 'mihomo-alpha'})
+
+
+def sidecar_auth_error_hint(m, log_path=None):
+    """Inspect recent sidecar warnings for Hysteria2 301/auth rejection to surface a clear diagnosis."""
+    if not isinstance(m, dict) or m.get('frontTransport') != 'udp':
+        return ''
+    path = Path(log_path) if log_path is not None else (BASE / 'core.log')
+    try:
+        with path.open('rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 4096))
+            tail = handle.read().decode('utf-8', 'ignore').lower()
+    except OSError:
+        return ''
+    if 'authentication failed' in tail or 'status code: 301' in tail or 'status=301' in tail:
+        return '（前置 Hysteria2 认证被拒 301，请检查节点密码/订阅，或暂停后重新检查配置刷新节点 IP）'
+    return ''
 
 
 class ControlReply(queue.Queue):
@@ -202,9 +222,12 @@ def probe_connectivity_204(gateway_port, core_auth):
     except Exception:
         return False
 
-def probe_exit(gateway, gateway_port, core_auth):
-    """One round over both IP services through the fixed gateway, with its per-request trace."""
-    def one(url):
+def probe_exit(gateway, gateway_port, core_auth, probes=None, check_204=True, timeout_seconds=EXIT_PROBE_TIMEOUT):
+    """One round over selected IP echo services through the fixed gateway, with per-request trace."""
+    targets = tuple(probes) if probes is not None else EXIT_PROBES
+
+    def one(item):
+        url, host = item
         started = time.monotonic()
         started_at = time.time()
         args = [
@@ -212,7 +235,7 @@ def probe_exit(gateway, gateway_port, core_auth):
             '-q',
             '-fsS',
             '--max-time',
-            '5',
+            str(int(timeout_seconds)),
             '--max-filesize',
             '16384',
             '--noproxy',
@@ -225,7 +248,7 @@ def probe_exit(gateway, gateway_port, core_auth):
         ]
         if core_auth:
             args += ['--proxy-user', core_auth]
-        p = cmd(args, timeout=6, check=False)
+        p = cmd(args, timeout=int(timeout_seconds) + 1, check=False)
         body, _, raw_metrics = p.stdout.partition('\n__GUARD_METRICS__')
         ip = None
         try:
@@ -235,7 +258,6 @@ def probe_exit(gateway, gateway_port, core_auth):
         if p.returncode == 0:
             ip = parse_probe_ip(body)
         trace = gateway.trace.snapshot(started)
-        host = next(h for u, h in EXIT_PROBES if u == url)
         trace['unidentified'] = [r for r in trace['requests'] if 'host' not in r]
         trace['requests'] = [r for r in trace['requests'] if r.get('host') == host]
         return {
@@ -249,9 +271,12 @@ def probe_exit(gateway, gateway_port, core_auth):
             'timing': {k: metrics.get(k) for k in ('time_connect', 'time_appconnect', 'time_starttransfer', 'time_total')},
         }
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(one, [url for url, _ in EXIT_PROBES]))
-    if results and not any(r.get('code') == 0 and r.get('ip') for r in results):
+    if len(targets) == 1:
+        results = [one(targets[0])]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+            results = list(pool.map(one, targets))
+    if check_204 and results and not any(r.get('code') == 0 and r.get('ip') for r in results):
         c204 = probe_connectivity_204(gateway_port, core_auth)
         for r in results:
             r['connectivity204'] = c204
@@ -280,6 +305,8 @@ class Guard:
             'automaticRestoreEnabled': False,
         }
         self.q = queue.Queue()
+        self._pause_requested = threading.Event()
+        self._probe_index = 0
         self.last_probe = 0
         self.last_tick = continuous()
         self.overlay = (BASE / 'armed').exists()
@@ -331,11 +358,7 @@ class Guard:
             'protectedPids': self._protected_pids(),
         }
 
-    def close_chain(self):
-        if self.gateway:
-            self.gateway.shutdown()
-            self.gateway.server_close()
-            self.gateway = None
+    def _terminate_sidecar_process(self):
         if self.core and self.core.poll() is None:
             self.core.terminate()
             try:
@@ -345,9 +368,14 @@ class Guard:
                 self.core.wait(timeout=2)
         self.core = None
 
-    def start_sidecar_and_overlay(self):
-        """Start the isolated sidecar Mihomo, probe/business gateways, and apply overlay rules."""
-        self.close_chain()
+    def close_chain(self):
+        if self.gateway:
+            self.gateway.shutdown()
+            self.gateway.server_close()
+            self.gateway = None
+        self._terminate_sidecar_process()
+
+    def _spawn_sidecar_process(self):
         core_log = BASE / 'core.log'
         rotate_log(core_log)
         with open(core_log, 'a') as log:
@@ -377,6 +405,17 @@ class Guard:
             raise RuntimeError('fixed core not ready: ' + ready_error)
         self.emit('FIXED_CORE_READY', ms=round((continuous() - ready_start) * 1000))
         os.chmod(RUN / 'core.sock', 0o600)
+
+    def restart_sidecar(self):
+        """Recycle only the sidecar Mihomo process (dropping stale pre-sleep QUIC/TCP sessions)
+        while preserving gateway ports and main Clash overlay rules."""
+        self._terminate_sidecar_process()
+        self._spawn_sidecar_process()
+
+    def start_sidecar_and_overlay(self):
+        """Start the isolated sidecar Mihomo, probe/business gateways, and apply overlay rules."""
+        self.close_chain()
+        self._spawn_sidecar_process()
 
         self.gateway = Gateway(
             self.m['gatewayPort'],
@@ -483,15 +522,58 @@ class Guard:
         self.checked('chain', chain_check, '落地绑定指定前置；不代表逐跳独立连通性检测')
         return {'configs': cfg, 'rules': rules}
 
-    def probe(self):
-        return probe_exit(self.gateway, self.m['gatewayPort'], self.core_auth)
+    def probe(self, steady=False):
+        if not steady or len(EXIT_PROBES) <= 1:
+            return probe_exit(self.gateway, self.m['gatewayPort'], self.core_auth)
+        idx = getattr(self, '_probe_index', 0)
+        self._probe_index = idx + 1
+        primary = EXIT_PROBES[idx % len(EXIT_PROBES)]
+        first = probe_exit(self.gateway, self.m['gatewayPort'], self.core_auth, probes=(primary,), check_204=False)
+        sample = first[0] if first else {}
+        if sample.get('ip') is not None:
+            return first
+        # Primary provider timed out/errored: immediately cross-check the remaining provider(s)
+        # before concluding the chain stalled, avoiding false freezes from single-provider rate limits.
+        others = tuple(item for item in EXIT_PROBES if item != primary)
+        backup = probe_exit(self.gateway, self.m['gatewayPort'], self.core_auth, probes=others, check_204=False)
+        combined = first + backup
+        if not any(r.get('code') == 0 and r.get('ip') for r in combined):
+            c204 = probe_connectivity_204(self.m['gatewayPort'], self.core_auth)
+            for r in combined:
+                r['connectivity204'] = c204
+        return combined
 
-    def restore_chain(self):
+    def _main_core_running(self):
+        """Return True if any non-sidecar Mihomo/Clash main proxy core process is currently alive."""
+        procs = processes()
+        configured = str((self.m or {}).get('proxyCorePath') or '').strip()
+        for path in procs.values():
+            if not path or '/LocalRouteGuard/' in path:
+                continue
+            if configured and path == configured:
+                return True
+            if Path(path).name.lower() in _MAIN_CORE_NAMES:
+                return True
+        return False
+
+    def restore_chain(self, allow_dead_core=False):
         if self.overlay:
             disk = Path(self.m['originalConfig'])
             payload = disk.read_text()
             snapshot = hashlib.sha256(payload.encode()).hexdigest()
-            api(self.m, '/configs?force=true', 'PUT', {'payload': payload})
+            try:
+                api(self.m, '/configs?force=true', 'PUT', {'payload': payload})
+            except (FileNotFoundError, ConnectionRefusedError):
+                if allow_dead_core and not self._main_core_running():
+                    # Explicit user pause while main proxy core is completely stopped:
+                    # no in-memory overlay exists and originalConfig on disk is untouched.
+                    self.overlay = False
+                    self.emit('ORIGINAL_CONFIGURATION_SKIPPED_CORE_STOPPED')
+                    cmd(['/usr/bin/dscacheutil', '-flushcache'], check=False)
+                    cmd(['/usr/bin/killall', '-HUP', 'mDNSResponder'], check=False)
+                    self.close_chain()
+                    return
+                raise
             if hashlib.sha256(disk.read_bytes()).hexdigest() != snapshot:
                 raise RuntimeError('configuration changed during restore')
             restored = api(self.m, '/rules').get('rules', [])
@@ -514,7 +596,7 @@ class Guard:
             raise RuntimeError('主核心就绪响应无效，未解除阻断')
         return True
 
-    def release_and_restore(self, release):
+    def release_and_restore(self, release, allow_dead_core=False):
         monitor = self.connectivity
         if monitor:
             monitor.invalidate()
@@ -529,7 +611,10 @@ class Guard:
                 )
                 write_lease()
                 self.emit('NETWORK_RELEASED_CONFIGURATION_PENDING')
-                self.restore_chain()
+                if allow_dead_core:
+                    self.restore_chain(allow_dead_core=True)
+                else:
+                    self.restore_chain()
                 self.state.pop('recoveryFailure', None)
                 write_lease()
             except Exception as error:
@@ -563,7 +648,7 @@ class Guard:
             (BASE / 'armed').unlink(missing_ok=True)
             self.fw.release()
 
-        self.release_and_restore(release)
+        self.release_and_restore(release, allow_dead_core=True)
         self.state.update(phase='PAUSED', reason=None, networkReleased=True, networkRestored=False)
         self.verify_ordinary_connectivity()
         self.emit('PAUSED_NETWORK_RELEASED')
@@ -610,6 +695,9 @@ class Guard:
                     client.sendall(json.dumps(snap, ensure_ascii=False).encode() + b'\n')
                     return
 
+            if obj.get('action') == 'pause':
+                # Signal any in-flight start/wake/verify step to abort promptly so pause never queues for minutes.
+                self._pause_requested.set()
             result = ControlReply()
             self.q.put((obj, result))
             reply = result.get(timeout=120)

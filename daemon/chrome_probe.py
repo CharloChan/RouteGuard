@@ -598,8 +598,11 @@ def run_isolated_chrome_probe(
     chrome_bin=None,
     home=None,
     resolver=None,
+    cancel_check=None,
 ):
     """Run one complete, zero-interference isolated Chromium WebRTC + DNS self-check."""
+    if cancel_check:
+        cancel_check()
     if home is None:
         try:
             home = pwd.getpwuid(uid).pw_dir
@@ -656,6 +659,8 @@ def run_isolated_chrome_probe(
         deadline = time.monotonic() + budget
         devtools_port = None
         while time.monotonic() < deadline:
+            if cancel_check:
+                cancel_check()
             if proc.poll() is not None:
                 raise BrowserInconclusive('browser', f'独立 Chrome 诊断进程提前退出（code={proc.returncode}）')
             if os.path.isfile(port_file):

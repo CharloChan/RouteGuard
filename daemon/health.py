@@ -1,15 +1,15 @@
 """Evidence for existing checks. No networking, policy decisions or secret configuration."""
 import subprocess,time
 from pathlib import Path
-from guardlib import EnvironmentChange,PowerInterruption,exit_verdict
+from guardlib import EnvironmentChange,PauseRequested,PowerInterruption,exit_verdict
 
 # TTLs are strictly sized above resident polling cadences (structure 3s, security 10s,
-# exit 15s, leak 30s) so healthy steady-state checks never flash false `stale`.
+# exit 45s, leak 30s) so healthy steady-state checks never flash false `stale`.
 SPECS=[
  ('firewall','防火墙',25),('main-core','Clash 核心响应',25),('core','固定链路核心',25),('power','后台与睡眠守护',25),
  ('configuration','配置完整性',25),('network','物理网络与 DHCP',25),('tun','TUN 与系统路由',25),('chain','前置 → 落地绑定',25),
  ('app-route','应用固定路由',25),('lan-proxy','系统代理不经区域网路',25),('udp','应用 UDP 防护',25),('ipv6-policy','IPv6 配置',25),
- ('privacy','浏览器策略变更',25),('dns','隧道 DNS 解析',45),('exit','最终出口 IP',45),
+ ('privacy','浏览器策略变更',25),('dns','隧道 DNS 解析',120),('exit','最终出口 IP',120),
  ('tcp-leak','直连 TCP 探针',75),('dns-leak','直连 DNS 探针',75),('ipv6-leak','直连 IPv6 探针',75),
  ('launch','启动拦截组件',30),('launch-proof','执行拦截自检',60),('integrity','应用完整性',65),
  ('dns-tcp-leak','直连 DNS TCP / DoT 探针',75),('browser','浏览器检测组件',24),('browser-dns','浏览器 DNS 路径',24),('webrtc','浏览器 ICE 本机验证',24)]
@@ -33,7 +33,7 @@ class Health:
         self.rows[key]={'id':key,'status':status,'checkedAt':time.time(),'detail':detail,'evidence':evidence or []}
     def run(self,key,fn,detail=''):
         try:value=fn()
-        except PowerInterruption:raise
+        except (PowerInterruption,PauseRequested):raise
         except EnvironmentChange as e:
             # Not a proxy fault: surfaced unwrapped so the resident holds instead of tripping.
             self.record(key,'pending',str(e));raise
@@ -74,7 +74,9 @@ class Health:
                 evidence.append({'label':'204 旁路诊断','value':'gstatic 204 同样不可达；固定链路或落地节点已断连'})
                 detail='出口探测与 204 诊断均失败，尚不能定位到前置或落地'
         else:
+            single_ok=len(samples)==1 and samples[0].get('code')==0 and samples[0].get('ip')==expected
             detail=('实测出口与预期不符' if mismatch else '出口探测失败，尚不能定位到前置或落地' if verdict!='confirmed'
+                    else '轮询检测服务返回预期出口' if single_ok
                     else '部分检测服务暂无回应，其余返回预期出口' if failed else '两个服务返回预期出口')
         self.record('exit',status,detail,[{'label':'预期出口','value':expected}]+evidence)
     def leaks(self,result):

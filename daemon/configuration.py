@@ -303,7 +303,7 @@ def build_bundle(m,source,front,landing,apps,front_ip,landing_ip,runtime,interfa
     original=source['original'];frontnode=clean_node(front['private'],'GUARD_FRONT',front_ip);exitnode=clean_node(landing['private'],'GUARD_EXIT',landing_ip,role='landing');exitnode['dialer-proxy']='GUARD_FRONT'
     new=copy.deepcopy(m);new.update(apps=apps,app='、'.join(x['name'] for x in apps),frontIP=front_ip,frontPort=frontnode['port'],frontTransport='udp' if frontnode['type']=='hysteria2' else 'tcp',landingIP=landing_ip,
         interface=interface,tun=tun['device'],expectedChain=[front['name'],landing['name']],frontNodeID=front['id'],landingNodeID=landing['id'],sourceHashes=source['hashes'],originalHash=source['hashes'][m['originalConfig']],configurationRevision=secrets.token_hex(16))
-    side={'mixed-port':new['sidecarPort'],'bind-address':'127.0.0.1','allow-lan':False,'mode':'rule','ipv6':False,'log-level':'silent','interface-name':interface,
+    side={'mixed-port':new['sidecarPort'],'bind-address':'127.0.0.1','allow-lan':False,'mode':'rule','ipv6':False,'log-level':'warning','interface-name':interface,
           'external-controller-unix':str(RUN/'core.sock'),'tun':{'enable':False},'proxies':[frontnode,exitnode],'rules':['MATCH,GUARD_EXIT'],'sniffer':{'enable':False},
           'dns':{'enable':True,'ipv6':False,'nameserver':['https://1.1.1.1/dns-query#GUARD_EXIT','https://8.8.8.8/dns-query#GUARD_EXIT'],'proxy-server-nameserver':['https://1.1.1.1/dns-query#GUARD_EXIT','https://8.8.8.8/dns-query#GUARD_EXIT']}}
     return {'manifest':new,'sidecar':side,'overlay':overlay_from(original,new)}

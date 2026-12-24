@@ -34,7 +34,7 @@ from configuration import daily_capabilities, follow_interface, refresh_bundle, 
 from delegates import delegate_sockets
 from domain_learning import DomainLearner
 from connectivity import Connectivity
-from guard_service import Guard, LeaseBudget, request, rotate_log, transition, write_lease
+from guard_service import Guard, LeaseBudget, request, rotate_log, sidecar_auth_error_hint, transition, write_lease
 from guardlib import (
     ANCHOR,
     BASE,
@@ -44,6 +44,7 @@ from guardlib import (
     EXIT_PROBE_HOSTS,
     EnvironmentChange,
     NetworkNotReady,
+    PauseRequested,
     PowerInterruption,
     ProcessWatch,
     active_physical_interface,
@@ -77,17 +78,19 @@ from proxy_clients import (
 from redact import redact_data
 from self_profile import SelfProfile
 
-BACKEND_REVISION = 57
+_REAL_SLEEP = time.sleep
+BACKEND_REVISION = 58
 STRUCTURE_CHECK_INTERVAL = 3.0
 LEASE_INTERVAL = 3.0
 STATUS_CACHE_INTERVAL = 1.0
 IDLE_STATUS_CACHE_INTERVAL = 3.0
-EXIT_PROBE_INTERVAL = 15.0
-# A probe bounds itself (DoH up to ~20 s over two endpoints, curl 6 s, 204 diagnosis 5 s);
+EXIT_PROBE_INTERVAL = 45.0
+# A probe bounds itself (DoH up to ~20 s over two endpoints, curl 8 s, 204 diagnosis 5 s);
 # this only catches a job that never returns, measured from when it actually starts.
 EXIT_PROBE_HUNG_AFTER = 45.0
 TRANSIENT_VERIFY_ATTEMPTS = 2
 TRANSIENT_VERIFY_RETRY_DELAY = 2.0
+WAKE_EXIT_RETRY_DELAY = 2.0
 # Declared upper bounds for long synchronous steps, during which the lease stays fresh.
 # Each is the sum of the step's own bounded timeouts with margin; past it SleepFence acts.
 # Arm and recheck include up to two Chrome self-check attempts (each: start 30 s, CDP list 4 s,
@@ -658,7 +661,26 @@ class Resident(Guard):
             if proxy.get('name') == 'GUARD_FIXED_V4':
                 proxy.update(username='guard', password=self.core_auth.split(':', 1)[1])
 
+    def _check_pause_requested(self):
+        ev = getattr(self, '_pause_requested', None)
+        if ev is not None and ev.is_set():
+            raise PauseRequested('收到暂停保护请求，中止当前检查')
+
+    def _sleep_interruptible(self, seconds):
+        self._check_pause_requested()
+        if seconds <= 0:
+            return
+        ev = getattr(self, '_pause_requested', None)
+        # Respect mocked time.sleep in unit tests while staying instantly wakeable by pause in production.
+        if ev is not None and time.sleep is _REAL_SLEEP:
+            if ev.wait(timeout=float(seconds)):
+                raise PauseRequested('收到暂停保护请求，中止当前检查')
+            return
+        time.sleep(float(seconds))
+        self._check_pause_requested()
+
     def _run_chrome_self_check(self, wake=False):
+        self._check_pause_requested()
         self.startup_browser_verified = False
         self.browser_generation = secrets.token_hex(16)
         self.state.update(
@@ -671,6 +693,7 @@ class Resident(Guard):
         # Same rule as the exit probe: a run that only did not finish is run once more; any
         # evidence (external candidate, wrong DNS answer) fails at once. Targets stay locked meanwhile.
         for attempt in (1, 2):
+            self._check_pause_requested()
             try:
                 evidence = self.chrome_probe_runner(
                     uid=self.m['uid'],
@@ -678,8 +701,11 @@ class Resident(Guard):
                     sidecar_port=self.m['sidecarPort'],
                     core_auth=self.core_auth,
                     heartbeat=write_lease,
+                    cancel_check=self._check_pause_requested,
                 )
                 break
+            except PauseRequested:
+                raise
             except BrowserInconclusive as error:
                 if attempt == 2:
                     raise CheckFailure(error.check, f'{error}（已复核一次）') from error
@@ -889,11 +915,13 @@ class Resident(Guard):
         self.publish_status_cache()
 
         try:
+            self._check_pause_requested()
             # Lock protected targets via Santa and confirm stableZero BEFORE loading PF fence_rules
             # once — avoiding a TUN-less BLOCK window and double `pfctl -F states` that stutters
             # non-protected remote desktop sessions (e.g. UURemote).
             # prepare() already invokes block() -> verify(True); no redundant second full hash pass.
             self._prepare_and_record_gate()
+            self._check_pause_requested()
             self.startup_browser_verified = False
             self.browser_evidence_valid = False
             self._transient_frozen = False
@@ -904,6 +932,7 @@ class Resident(Guard):
             self.state['apps'] = apps
             if not apps.get('stableZero'):
                 raise RuntimeError('受保护应用进程未稳定退出')
+            self._check_pause_requested()
             # Sparkle/Squirrel updaters often replace the .app bundle right when SIGTERM arrives.
             # Catch and re-lock the updated same-TeamID binaries before bringing up the fence so
             # allow_apps() never trips on stale hashes.
@@ -911,11 +940,13 @@ class Resident(Guard):
                 self._wait_inventory_settle()
                 self._prepare_and_record_gate('应用退出时更新，已重新核验并锁定新版程序')
                 self.emit('APP_UPDATED_ON_STOP_REPREPARED')
+            self._check_pause_requested()
             self.state['oldProtectedConnectionsClosed'] = len(close_protected_connections(self.m))
             (RUN / 'sleep-trip').unlink(missing_ok=True)
             (RUN / 'wake-at').unlink(missing_ok=True)
             atomic(BASE / 'sidecar.json', self.bundle['sidecar'])
             self.start_sidecar_and_overlay()
+            self._check_pause_requested()
             self.state['preexistingServiceConnectionsClosed'] = len(close_unrouted_service_connections(self.m))
 
             with transition():
@@ -924,11 +955,15 @@ class Resident(Guard):
                 self.fw.load(fence_rules(self.m, self.fw.maintenance))
                 write_lease()
 
+            self._check_pause_requested()
             self.check_structure(force=True)
+            self._check_pause_requested()
             self.verified_exit_samples('启用检查')
 
+            self._check_pause_requested()
             self._run_leak_probes('physical egress canary escaped')
 
+            self._check_pause_requested()
             self.health.record('privacy', detail='独立隔离 Chrome 实例未改动日常浏览器策略')
             self._run_chrome_self_check(wake=False)
 
@@ -942,6 +977,10 @@ class Resident(Guard):
             self.last_idle_check = now
             self.idle_baseline_continuous = now
             write_lease()
+        except PauseRequested:
+            self.emit('ARM_CANCELLED_BY_PAUSE')
+            self.pause()
+            return
         except Exception as exc:
             self.tick_failure(exc)
             raise
@@ -992,21 +1031,22 @@ class Resident(Guard):
             for job in jobs:
                 job.result()
 
-    def probe(self):
+    def probe(self, steady=False):
         # DNS is not judged on its own: the gateway resolves each probe host, so a DNS failure
         # is a probe that got no IP and follows the exit rule (one bounded re-probe, then trip).
         # The health row still names the DNS stage from the gateway trace.
         if threading.current_thread() is threading.main_thread():
             write_lease()
-        return super().probe()
+        return super().probe(steady=steady)
 
-    def verified_exit_samples(self, step):
+    def verified_exit_samples(self, step, retry_delay=0.0):
         """Exit check for synchronous steps. A wrong IP fails at once; a probe that only timed
         out gets one bounded re-probe, the same rule as the steady-state freeze-and-verify.
         A timeout is not a leak: the structure check just before has confirmed that protected
         traffic can only take the fixed chain, so it simply stalls while we look again."""
         expected = self.m['expectedIP']
         for attempt in (1, 2):
+            self._check_pause_requested()
             samples = self.probe()
             self.state['samples'] = samples
             self.observed_samples(samples)
@@ -1021,7 +1061,10 @@ class Resident(Guard):
                     step=step,
                     samples=[{'service': s.get('service'), 'code': s.get('code'), 'ip': s.get('ip')} for s in samples],
                 )
-        raise CheckFailure('exit', f'{step}：复核后出口仍超时或失败')
+                if retry_delay > 0:
+                    self._sleep_interruptible(retry_delay)
+        hint = sidecar_auth_error_hint(self.m)
+        raise CheckFailure('exit', f'{step}：复核后出口仍超时或失败{hint}')
 
     def _handle_transient_probe_timeout(self, failed_samples):
         with self._lease_covered(VERIFY_LEASE_BUDGET):
@@ -1039,6 +1082,7 @@ class Resident(Guard):
         )
         verify_samples = None
         for attempt in range(1, TRANSIENT_VERIFY_ATTEMPTS + 1):
+            self._check_pause_requested()
             self.check_structure(force=True)
             verify_samples = self.probe()
             self.state['samples'] = verify_samples
@@ -1050,9 +1094,10 @@ class Resident(Guard):
                 break
             if attempt < TRANSIENT_VERIFY_ATTEMPTS:
                 self.check_power_interlock()
-                time.sleep(TRANSIENT_VERIFY_RETRY_DELAY)
+                self._sleep_interruptible(TRANSIENT_VERIFY_RETRY_DELAY)
         else:
-            raise CheckFailure('exit', '冻结复核后两个出口检测服务仍无回应')
+            hint = sidecar_auth_error_hint(self.m)
+            raise CheckFailure('exit', f'冻结复核后两个出口检测服务仍无回应{hint}')
         self.check_structure(force=True)
         with transition():
             self.check_power_interlock()
@@ -1063,7 +1108,7 @@ class Resident(Guard):
 
     def _started_probe(self, clock):
         clock['started'] = continuous()
-        return self.probe()
+        return self.probe(steady=True)
 
     def poll_exit_probe(self, now):
         if self.ip_job:
@@ -1192,6 +1237,9 @@ class Resident(Guard):
         self.emit('ORDINARY_RELEASED_APPS_LOCKED')
 
     def pause(self):
+        ev = getattr(self, '_pause_requested', None)
+        if ev is not None:
+            ev.clear()
         self.candidate = None
         self.config_generation = self.config_generation + 1
         self.config_error = None
@@ -1203,6 +1251,9 @@ class Resident(Guard):
         if (BASE / 'armed').exists():
             with transition():
                 self.fw.load(BLOCK)
+        # Release PF and restore Clash overlay BEFORE unlocking protected targets: if a live
+        # proxy core refuses restoration and re-blocks PF, targets stay strictly locked.
+        super().pause()
         self.gate.release()
         self.state['strictLaunchGateAvailable'] = False
         self.state.pop('apps', None)
@@ -1210,7 +1261,6 @@ class Resident(Guard):
         self.state.pop('holdKind', None)
         self.cooldown.deadline = None
         self.thaw()
-        super().pause()
         self.health.active = False
         self.cooldown.deadline = None
         self.leak_job = None
@@ -1346,6 +1396,7 @@ class Resident(Guard):
     def _recheck_hold(self):
         """Recheck after a sleep or network hold. Chrome runs again only when its evidence
         can have changed: a different physical network, or no completed check this activation."""
+        self._check_pause_requested()
         kept = {k: self.health.rows[k] for k in BROWSER_EVIDENCE_ROWS if k in self.health.rows}
         self.health.begin()
         self.startup_browser_verified = False
@@ -1355,6 +1406,7 @@ class Resident(Guard):
         write_lease()
         self.gate.proofAt = None
         self.gatecheck(True)
+        self._check_pause_requested()
         self.baseline_unchanged()
         try:
             network_changed = physical_network(self.m['interface']) != self.fw.maintenance
@@ -1365,20 +1417,29 @@ class Resident(Guard):
                 self.fw.prepare_network(self.m['interface'])
                 self.fw.load(BLOCK)
             self.emit('HOLD_NETWORK_POLICY_UPDATED', policy=self.fw.maintenance)
+        self._check_pause_requested()
         close_protected_connections(self.m)
         # A DoH connection kept alive across sleep or a network change only times out; the cache stays.
         self.gateway.resolve.close()
         if self.business_gateway:
             self.business_gateway.resolve.close()
+        # Drop stale pre-sleep QUIC/UDP (e.g. Hysteria2) and half-open TCP sessions inside the
+        # sidecar Mihomo process so wake exit probing starts on a clean transport handshake.
+        if self.core is not None:
+            self.restart_sidecar()
+        self._check_pause_requested()
         with transition():
             (RUN / 'sleep-trip').unlink(missing_ok=True)
             (RUN / 'wake-at').unlink(missing_ok=True)
             self.fw.load(fence_rules(self.m, self.fw.maintenance))
             write_lease()
         self.check_structure(force=True)
-        self.verified_exit_samples('唤醒复检')
+        self._check_pause_requested()
+        self.verified_exit_samples('唤醒复检', retry_delay=WAKE_EXIT_RETRY_DELAY)
         write_lease()
+        self._check_pause_requested()
         self._run_leak_probes('wake leak canary escaped')
+        self._check_pause_requested()
         if network_changed or not self.browser_evidence_valid:
             self.health.record('privacy', detail='独立隔离 Chrome 实例未改动日常浏览器策略')
             self._run_chrome_self_check(wake=True)
@@ -2015,6 +2076,10 @@ class Resident(Guard):
         while True:
             try:
                 self.tick()
+            except PauseRequested:
+                # A user pause arrived mid-recheck/verify: skip fault escalation and pause immediately.
+                self.emit('RECHECK_CANCELLED_BY_PAUSE')
+                self.pause()
             except Exception as exc:
                 try:
                     self.tick_failure(exc)

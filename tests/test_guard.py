@@ -161,6 +161,23 @@ class GuardTests(unittest.TestCase):
             self.assertTrue((p/'armed').exists());guard.fw.release.assert_called_once()
             self.assertEqual(guard.fw.load.call_args.args[0],g.BLOCK)
             self.assertEqual(guard.state['phase'],'ERROR');self.assertFalse(guard.state['networkReleased'])
+    def test_pause_succeeds_when_main_core_is_completely_stopped(self):
+        with TemporaryDirectory() as d,patch('guard_service.BASE',Path(d)),patch('guard_service.transition'),patch('guard_service.write_lease'),patch('guard_service.api',side_effect=FileNotFoundError('sock missing')),patch('guard_service.processes',return_value={1:'/sbin/launchd'}),patch('guard_service.cmd'):
+            p=Path(d);(p/'armed').touch();(p/'orig').write_text('{}')
+            guard=make_resident(self);guard.state={'phase':'WAITING_FOR_CORE'};guard.emit=unittest.mock.Mock();guard.m={'originalConfig':str(p/'orig')};guard.fw=unittest.mock.Mock();guard.overlay=True;guard.verify_ordinary_connectivity=unittest.mock.Mock()
+            import guard_service as gs
+            gs.Guard.pause(guard)
+            self.assertFalse(guard.overlay);self.assertEqual(guard.state['phase'],'PAUSED')
+            guard.fw.release.assert_called_once()
+            guard.emit.assert_any_call('ORIGINAL_CONFIGURATION_SKIPPED_CORE_STOPPED')
+    def test_pause_still_reblocks_when_main_core_is_alive_and_socket_refuses(self):
+        with TemporaryDirectory() as d,patch('guard_service.BASE',Path(d)),patch('guard_service.transition'),patch('guard_service.write_lease'),patch('guard_service.api',side_effect=ConnectionRefusedError('refused')),patch('guard_service.processes',return_value={99:'/Library/Application Support/clash-verge-service/cores/verge-mihomo'}):
+            p=Path(d);(p/'armed').touch();(p/'orig').write_text('{}')
+            guard=make_resident(self);guard.state={'phase':'BLOCKED'};guard.emit=unittest.mock.Mock();guard.m={'originalConfig':str(p/'orig')};guard.fw=unittest.mock.Mock();guard.overlay=True
+            import guard_service as gs
+            with self.assertRaises(ConnectionRefusedError):gs.Guard.pause(guard)
+            self.assertEqual(guard.state['phase'],'ERROR');self.assertTrue((p/'armed').exists())
+            self.assertEqual(guard.fw.load.call_args.args[0],g.BLOCK)
     def test_pf_release_never_global_disable(self):
         with TemporaryDirectory() as d,patch('guardlib.BASE',Path(d)):
             fw=g.Firewall();fw.state=Path(d)/'state';fw.state.write_text('{"token":"123"}')

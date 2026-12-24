@@ -44,6 +44,9 @@ def exit_verdict(samples,expected):
 class EnvironmentChange(RuntimeError):
     """The physical network changed or is not ready. Not a proxy fault: hold and recheck."""
 
+class PauseRequested(RuntimeError):
+    """An interactive user pause interrupted an in-flight start or recheck step."""
+
 def cmd(args,data=None,timeout=8,check=True):
     p=subprocess.run(args,input=data,text=True,capture_output=True,timeout=timeout)
     if check and p.returncode:raise RuntimeError(Path(args[0]).name+' failed: '+p.stderr[-300:])

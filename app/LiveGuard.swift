@@ -623,7 +623,7 @@ final class InputActivityMonitor: @unchecked Sendable {
     var busy: Bool { operation != nil }
     var phase: String { connected ? snapshot?.phase ?? "UNKNOWN" : "UNAVAILABLE" }
     /// The backend built from the same source as this app; `tests/test_preflight.py` keeps it equal to the daemon's.
-    static let backendRevision = 57
+    static let backendRevision = 58
     /// Any revision of this backend: enough to pause it safely and to show its state.
     var supported: Bool { connected && snapshot?.recoveryRevision != nil }
     /// App and backend are installed together, so one revision match covers every capability.
@@ -853,7 +853,11 @@ final class InputActivityMonitor: @unchecked Sendable {
     var candidateActive: Bool { ["checking", "ready"].contains(candidateState) }
     var editingLocked: Bool { !configurable || busy || phase != "PAUSED" || candidateActive }
     var canArm: Bool { startBlockReason == nil && !showsBusy && ["PAUSED", "ORDINARY_LOCKED"].contains(phase) }
-    var canPause: Bool { supported && !showsBusy && phase != "PAUSED" }
+    var canPause: Bool {
+        guard supported, operation != "pause" else { return false }
+        if operation == "arm" || operation == "recheck" { return true }
+        return !showsBusy && phase != "PAUSED"
+    }
     @Published var customTargets: [ProtectedApplication] = []
     var draftApplications: [ProtectedApplication] {
         let savedByPath = Dictionary(selectedApplications.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
@@ -980,7 +984,8 @@ final class InputActivityMonitor: @unchecked Sendable {
         }
     }
     func perform(_ action: String, parameters: [String: Any] = [:]) {
-        guard !busy else { return }
+        let canInterrupt = action == "pause" && (operation == "arm" || operation == "recheck")
+        guard !busy || canInterrupt else { return }
         guard [
             "arm", "pause", "recheck",
             "configuration-catalog", "configuration-probe", "configuration-commit", "configuration-cancel",
@@ -996,12 +1001,18 @@ final class InputActivityMonitor: @unchecked Sendable {
         let payload: Data
         do { payload = try JSONSerialization.data(withJSONObject: parameters.merging(["action": action]) { _, new in new }) + Data([10]) }
         catch { self.error = "请求格式无效"; return }
-        operation = action; sequence += 1; error = ""; notice = ""
+        operation = action; sequence += 1; let startGeneration = sequence; error = ""; notice = ""
         Task {
-            defer { operation = nil }
+            defer {
+                if sequence == startGeneration {
+                    operation = nil
+                }
+            }
             do {
                 let value = try await send(action, payload)
+                guard sequence == startGeneration else { return }
                 sequence += 1
+                operation = nil
                 receive(value)
                 if let rawErr = value.error, !rawErr.isEmpty {
                     if action == "set-cooldown-seconds" && rawErr.contains("unexpected request parameters") {
@@ -1031,6 +1042,7 @@ final class InputActivityMonitor: @unchecked Sendable {
                     if action == "domain-clear" { showToast("已清空已学网域") }
                 }
             } catch {
+                guard sequence == startGeneration else { return }
                 let ns = error as NSError
                 if ns.domain == "Guard" && (ns.code == 1 || ns.code == 2 || ns.code == 3) {
                     connected = false
@@ -1368,5 +1380,8 @@ func eventName(_ name: String) -> String {
         "PROXY_CLIENT_UPDATED":"已切换对接代理核心",
         "PRESET_SAVED":"已收藏保护方案",
         "PRESET_DELETED":"已移除收藏方案",
+        "ORIGINAL_CONFIGURATION_SKIPPED_CORE_STOPPED":"代理核心已停止，已直接解除保护",
+        "ARM_CANCELLED_BY_PAUSE":"已取消启用并暂停保护",
+        "RECHECK_CANCELLED_BY_PAUSE":"已取消复检并暂停保护",
     ][name] ?? name
 }

@@ -137,6 +137,38 @@ class RunnerBudgetTests(unittest.TestCase):
         self.assertIn(f'未在 {chrome_probe.STARTUP_BUDGET:.0f} 秒内启动完成', str(result))
         cdp.assert_not_called()
 
+    def test_pause_cancel_aborts_chrome_wait_loop_and_cleans_up(self):
+        from guardlib import PauseRequested
+
+        clock = FakeClock(ready=99.0)
+        ticks = [0]
+
+        def cancel_after_two_polls():
+            ticks[0] += 1
+            if ticks[0] >= 3:
+                raise PauseRequested('pause requested')
+
+        def popen(args, **kwargs):
+            clock.user_data_dir = next(a.split('=', 1)[1] for a in args if a.startswith('--user-data-dir='))
+            proc = Mock(pid=4242)
+            proc.poll.return_value = None
+            return proc
+
+        fake_time = types.SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep, time=time.time)
+        with patch('chrome_probe.time', fake_time), \
+                patch('chrome_probe.subprocess.Popen', side_effect=popen), \
+                patch('chrome_probe.os.killpg') as killpg, \
+                patch('chrome_probe.discover_diagnostic_browser', return_value={'executable': '/bin/true', 'bundleID': 'com.google.Chrome'}), \
+                patch('chrome_probe.effective_chrome_webrtc_policy', return_value=None):
+            with self.assertRaises(PauseRequested):
+                chrome_probe.run_isolated_chrome_probe(
+                    uid=os.getuid(),
+                    gid=os.getgid(),
+                    sidecar_port=1,
+                    cancel_check=cancel_after_two_polls,
+                )
+        killpg.assert_called()
+
 
 class ProxyCloseTests(unittest.TestCase):
     def test_closing_the_proxy_does_not_wait_for_a_stalled_lookup(self):

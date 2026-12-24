@@ -620,6 +620,89 @@ class HighLoadLeaseAndAsyncGateTests(unittest.TestCase):
         self.assertIn('预期出口', labels)
         self.assertIn('204 旁路诊断', labels)
 
+    def test_wake_recheck_restarts_sidecar_before_fence_and_backs_off_between_retries(self):
+        import resident
+
+        r = self._resident()
+        order = Mock()
+        r.core = Mock()
+        r.gateway.resolve.close = order.probe_close
+        r.business_gateway = Mock()
+        r.business_gateway.resolve.close = order.biz_close
+        r.restart_sidecar = order.restart_sidecar
+        r.fw.load = order.fw_load
+        r.check_structure = order.check_structure
+        timeout_round = [
+            {'service': 'https://api.ipify.org?format=json', 'ip': None, 'code': 28},
+            {'service': 'https://checkip.amazonaws.com/', 'ip': None, 'code': 28},
+        ]
+        ok_round = [
+            {'service': 'https://api.ipify.org?format=json', 'ip': '24.249.30.21', 'code': 0},
+            {'service': 'https://checkip.amazonaws.com/', 'ip': '24.249.30.21', 'code': 0},
+        ]
+        r.probe = Mock(side_effect=[timeout_round, ok_round])
+        r.gatecheck = Mock()
+        r.baseline_unchanged = Mock()
+        r._run_leak_probes = Mock()
+        r._enter_guarded = Mock()
+        r.browser_evidence_valid = True
+        r.fw.maintenance = 'same'
+        sleeps = []
+        with tempfile.TemporaryDirectory() as tmp, patch('resident.RUN', Path(tmp)), patch('resident.write_lease'), \
+                patch('resident.physical_network', return_value='same'), patch('resident.close_protected_connections'), \
+                patch('resident.transition'), patch('resident.fence_rules', return_value='FENCE'), \
+                patch.object(r, '_sleep_interruptible', side_effect=lambda s: sleeps.append(s)):
+            r._recheck_hold()
+        call_names = [c[0] for c in order.mock_calls]
+        self.assertLess(call_names.index('restart_sidecar'), call_names.index('fw_load'))
+        self.assertLess(call_names.index('biz_close'), call_names.index('restart_sidecar'))
+        self.assertEqual(r.probe.call_count, 2)
+        self.assertEqual(sleeps, [resident.WAKE_EXIT_RETRY_DELAY])
+
+    def test_steady_probe_alternates_single_source_and_fails_over_on_timeout(self):
+        import guard_service
+        from guardlib import EXIT_PROBES
+
+        g = make_resident(self)
+        g.gateway = Mock()
+        g.m = {'gatewayPort': 50002, 'expectedIP': '24.249.30.21'}
+        g.core_auth = None
+        seen_probes = []
+
+        def fake_probe_exit(gw, port, auth, probes=None, check_204=True, timeout_seconds=8):
+            seen_probes.append(tuple(probes) if probes is not None else EXIT_PROBES)
+            url, _ = (probes or EXIT_PROBES)[0]
+            # Round 1: primary ipify OK; Round 2: primary aws OK; Round 3: primary ipify times out -> failover aws OK
+            if len(seen_probes) == 3:
+                return [{'service': url, 'ip': None, 'code': 28}]
+            return [{'service': url, 'ip': '24.249.30.21', 'code': 0}]
+
+        with patch('guard_service.probe_exit', side_effect=fake_probe_exit), \
+                patch('guard_service.probe_connectivity_204') as p204:
+            r1 = guard_service.Guard.probe(g, steady=True)
+            r2 = guard_service.Guard.probe(g, steady=True)
+            r3 = guard_service.Guard.probe(g, steady=True)
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(seen_probes[0], (EXIT_PROBES[0],))
+        self.assertEqual(seen_probes[1], (EXIT_PROBES[1],))
+        # Round 3 primary timed out -> automatically cross-checked backup without 204 probe or freeze
+        self.assertEqual(len(r3), 2)
+        self.assertEqual(seen_probes[2], (EXIT_PROBES[0],))
+        self.assertEqual(seen_probes[3], (EXIT_PROBES[1],))
+        self.assertEqual(r3[1]['ip'], '24.249.30.21')
+        p204.assert_not_called()
+
+    def test_hysteria2_301_auth_error_hint_appended_on_exit_failure(self):
+        import guard_service
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'core.log'
+            log.write_text('level=warning msg="hysteria2 authentication failed, status code: 301"\n')
+            hint = guard_service.sidecar_auth_error_hint({'frontTransport': 'udp'}, log_path=log)
+            self.assertIn('301', hint)
+            self.assertEqual(guard_service.sidecar_auth_error_hint({'frontTransport': 'tcp'}, log_path=log), '')
+
 
 if __name__ == '__main__':
     unittest.main()

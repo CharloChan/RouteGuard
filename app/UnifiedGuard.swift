@@ -804,6 +804,24 @@ struct UnifiedGuardView: View {
                         }
                         .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, wobbleScale: 0.85, pullEnabled: true))
                         .help("解除受保护应用的启动锁定并回到待命状态")
+                    } else if isStarting && live.canPause {
+                        Button {
+                            GuardHaptics.tap()
+                            live.perform("pause")
+                        } label: {
+                            Text(live.operation == "pause" ? "暂停中…" : "取消")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 14)
+                                .frame(height: 46)
+                                .background(Color.white.opacity(0.085), in: Capsule())
+                                .overlay(
+                                    LiquidFresnelRim(shape: Capsule(), tint: .white, intensity: 0.72, chromatic: false, lineWidth: 0.85)
+                                )
+                        }
+                        .buttonStyle(LiquidJellyButtonStyle(cornerRadius: 999, tint: .white, wobbleScale: 0.85, pullEnabled: true))
+                        .disabled(live.operation == "pause")
+                        .help("中止当前自检或唤醒复检并暂停保护")
                     }
                 }
                 .tourSpotlightTarget(.masterSwitch)

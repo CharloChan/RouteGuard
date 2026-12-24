@@ -182,4 +182,33 @@ class LifecycleTests(unittest.TestCase):
             g._wait_inventory_settle.assert_called_once()
             g.emit.assert_any_call('APP_UPDATED_ON_STOP_REPREPARED')
             self.assertEqual(g.health.rows['integrity']['status'], 'passed')
+    def test_pause_interrupts_in_flight_arm_and_cleans_up_without_tripping(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d); (base/'manifest.json').write_text('{}'); (base/'sleep-ready').touch()
+            g=make_resident(self)
+            g.bundle={'sidecar':{}}
+            g.m={'apps':[{'path':'/Applications/ChatGPT.app','name':'ChatGPT'}],'interface':'en0','tun':'utun4','expectedIP':'1.1.1.1'}
+            g.state={'phase':'PAUSED'}; g.emit=Mock(); g.fw=Mock(); g.gate=Mock(); g.gate.inventory_drifted.return_value=False
+            g.align_saved_configuration=Mock(); g.baseline_unchanged=Mock(); g.follow_current_interface=Mock()
+            g._prepare_runtime_credentials=Mock(); g.start_sidecar_and_overlay=Mock(); g.check_structure=Mock()
+            g.check_power_interlock=Mock(); g.trip=Mock(); g.pause=Mock()
+            def trigger_pause_mid_arm(*a, **k):
+                g._pause_requested.set()
+                return {'stableZero': True}
+            with patch('resident.BASE',base),patch('resident.RUN',base),patch('resident.physical_network',return_value={'interface':'en0'}), \
+                    patch('resident.api',return_value={'tun':{'enable':True,'device':'utun4'}}), \
+                    patch('resident.stop_protected_apps',side_effect=trigger_pause_mid_arm), \
+                    patch('resident.write_lease'):
+                g._arm()
+            g.trip.assert_not_called()
+            g.pause.assert_called_once()
+            g.emit.assert_any_call('ARM_CANCELLED_BY_PAUSE')
+    def test_resident_pause_keeps_apps_locked_if_pf_restore_fails(self):
+        g=make_resident(self); g.m={}; g.gate=Mock(); g.thaw=Mock(); g.cooldown=Cooldown(300); g.state={'phase':'GUARDED'}
+        with tempfile.TemporaryDirectory() as d,patch('resident.BASE',Path(d)),patch('resident.RUN',Path(d)), \
+                patch('guard_service.Guard.pause',side_effect=RuntimeError('core refused restore')):
+            with self.assertRaisesRegex(RuntimeError, 'core refused restore'):
+                g.pause()
+        g.gate.release.assert_not_called()
+        g.thaw.assert_not_called()
 if __name__=='__main__':unittest.main()

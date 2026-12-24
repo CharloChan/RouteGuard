@@ -26,7 +26,7 @@ actor TestSender {
             for _ in 0..<200 { if !store.busy { return }; try await Task.sleep(nanoseconds: 10_000_000) }
             fatalError("operation did not settle")
         }
-        let json = #"{"phase":"PAUSED","recoveryRevision":57,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
+        let json = #"{"phase":"PAUSED","recoveryRevision":58,"configurationRevision":"v1","cooldownSeconds":15,"capabilities":{"diagnosticBrowserBundleID":"com.google.Chrome","maxApplications":16},"browser":{"chromeAvailable":true,"active":false,"coverage":"local only","scope":"isolated"},"frontNodeID":"f","landingNodeID":"l","protectedApps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"catalog":{"revision":"c","nodes":[{"id":"f","name":"Front","kind":"ss","provider":"local","reason":"","eligible":true},{"id":"l","name":"Exit","kind":"socks5","provider":"local","reason":"","eligible":true}],"apps":[{"path":"/Applications/Business.app","name":"Business","bundleID":"com.example.Business","teamID":"T","executable":"/Applications/Business.app/Contents/MacOS/Business","eligible":true}],"warnings":[],"ruleCount":379}}"#
         let base = try JSONDecoder().decode(LiveSnapshot.self, from: Data(json.utf8))
         let s = LiveStore(autoRefresh: false); s.receive(base)
         check(s.dailyReady && s.canArm && s.canProbe, "installed closed Chrome can start")
@@ -405,6 +405,28 @@ actor TestSender {
         check(slow.showsBusy && !slow.canArm, "slow request dims controls")
         try await settled(slow)
         check(!slow.showsBusy, "controls return when the request ends")
+        // Pause can interrupt an in-flight arm operation cleanly without being blocked by busy.
+        final class ActionLog: @unchecked Sendable {
+            private let lock = NSLock()
+            var items: [String] = []
+            func append(_ value: String) { lock.lock(); items.append(value); lock.unlock() }
+        }
+        let armLog = ActionLog()
+        let interruptible = LiveStore(autoRefresh: false, send: { action, _ in
+            armLog.append(action)
+            if action == "arm" {
+                try await Task.sleep(nanoseconds: 500_000_000)
+                var checking = base; checking.phase = "CHECKING"; return checking
+            }
+            return base
+        })
+        interruptible.receive(base)
+        interruptible.perform("arm")
+        check(interruptible.operation == "arm" && interruptible.canPause, "in-flight arm keeps pause enabled for immediate cancel")
+        interruptible.perform("pause")
+        check(interruptible.operation == "pause" && !interruptible.canPause, "pause supersedes arm and disables duplicate pause")
+        try await settled(interruptible)
+        check(armLog.items == ["arm", "pause"] && interruptible.phase == "PAUSED", "cancelling in-flight arm settles cleanly into PAUSED")
         // An unchanged status reply must not redraw; a changed one must.
         let quiet = LiveStore(autoRefresh: false); quiet.receive(base)
         var redraws = 0
