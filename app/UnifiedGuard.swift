@@ -3458,8 +3458,8 @@ struct UnifiedSettingsBody: View {
                                 HairlineDivider()
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("允许 Tailscale 组网内网").font(.callout)
-                                        Text("仅放行 100.64.0.0/10 互访，严禁 DNS 与出口节点").font(.caption2).foregroundStyle(.secondary)
+                                        Text("允许虚拟组网内网").font(.callout)
+                                        Text("仅放行私有组网网段互访，严禁 DNS 与公网出口").font(.caption2).foregroundStyle(.secondary)
                                     }
                                     Spacer(minLength: 8)
                                     TealToggleSwitch(
@@ -4275,7 +4275,7 @@ struct CommandPaletteDrawerBody: View {
                 live.setKeepAwake(!ka); onClose()
             })
             let mesh = live.snapshot?.allowMeshLan == true
-            list.append(PaletteCommand(id: "mesh-lan", title: mesh ? "关闭 Tailscale 组网内网放行" : "允许 Tailscale 组网内网放行", keywords: "Tailscale 组网 内网 SSH 100.64", symbol: "network", badge: mesh ? "开" : "关") {
+            list.append(PaletteCommand(id: "mesh-lan", title: mesh ? "关闭虚拟组网内网放行" : "允许虚拟组网内网放行", keywords: "组网 虚拟内网 Tailscale ZeroTier WireGuard VPN SSH 100.64", symbol: "network", badge: mesh ? "开" : "关") {
                 live.setAllowMeshLan(!mesh); onClose()
             })
         }

@@ -624,7 +624,7 @@ final class InputActivityMonitor: @unchecked Sendable {
     var busy: Bool { operation != nil }
     var phase: String { connected ? snapshot?.phase ?? "UNKNOWN" : "UNAVAILABLE" }
     /// The backend built from the same source as this app; `tests/test_preflight.py` keeps it equal to the daemon's.
-    static let backendRevision = 62
+    static let backendRevision = 63
     /// Any revision of this backend: enough to pause it safely and to show its state.
     var supported: Bool { connected && snapshot?.recoveryRevision != nil }
     /// App and backend are installed together, so one revision match covers every capability.
@@ -1037,7 +1037,7 @@ final class InputActivityMonitor: @unchecked Sendable {
                         showToast(value.keepAwake == true ? "已开启保护中防休眠" : "已关闭保护中防休眠")
                     }
                     if action == "set-allow-mesh-lan" {
-                        showToast(value.allowMeshLan == true ? "已允许 Tailscale 组网内网（100.64.0.0/10）" : "已关闭 Tailscale 组网内网放行")
+                        showToast(value.allowMeshLan == true ? "已允许虚拟组网私有内网互访" : "已关闭虚拟组网内网放行")
                     }
                     if action == "set-cooldown-seconds", let sec = value.cooldownSeconds {
                         showToast("故障冷却时长已设为 \(sec) 秒")
@@ -1381,7 +1381,7 @@ func eventName(_ name: String) -> String {
         "COOLDOWN_SECONDS_UPDATED":"已更新冷却时长",
         "IDLE_EXIT_UPDATED":"已更新闲置自动退出",
         "KEEP_AWAKE_UPDATED":"已更新保护中防休眠设置",
-        "ALLOW_MESH_LAN_UPDATED":"已更新 Tailscale 组网内网放行设置",
+        "ALLOW_MESH_LAN_UPDATED":"已更新虚拟组网内网放行设置",
         "COMPANION_RULES_REFRESHED":"已刷新辅助程序规则",
         "APP_UPDATED_ON_STOP_REPREPARED":"检测到应用退出时更新，已重新核验并更新拦截规则",
         "DOMAIN_REMOVED":"已移除单条已学网域",

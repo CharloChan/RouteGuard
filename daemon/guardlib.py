@@ -429,14 +429,16 @@ def lan_rules(iface,policy):
             f'pass in quick on {iface} inet from {network} to {{ ({iface}), 224.0.0.0/4, 255.255.255.255 }} keep state label "GUARD_LAN"\n'
             'pass quick on { awdl0, llw0 } all label "GUARD_P2P"\n')
 
+_MESH_LAN_NETS='{ 100.64.0.0/10, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }'
+
 def mesh_lan_rules(iface):
-    """Allow peer-to-peer IPv4 mesh overlay traffic strictly within RFC 6598 CGNAT
-    (100.64.0.0/10, e.g. Tailscale) on non-physical interfaces while keeping DNS
-    (53/853), IPv6, Exit Nodes, Subnet Routers, and all public IPs blocked."""
+    """Allow peer-to-peer IPv4 mesh/VPN overlay traffic strictly within RFC 6598 + RFC 1918
+    private ranges (Tailscale, Headscale, NetBird, ZeroTier, WireGuard, OpenVPN, corporate LANs)
+    on non-physical interfaces while keeping DNS (53/853), IPv6, Exit Nodes, and all public IPs blocked."""
     if not re.fullmatch(r'en\d+',iface):raise ValueError('invalid mesh exclusion interface')
-    return (f'block drop quick on ! {iface} inet proto {{ tcp, udp }} to 100.64.0.0/10 port {{ 53, 853 }} label "GUARD_MESH_DNS"\n'
-            f'pass out quick on ! {iface} inet from 100.64.0.0/10 to 100.64.0.0/10 keep state label "GUARD_MESH"\n'
-            f'pass in quick on ! {iface} inet from 100.64.0.0/10 to 100.64.0.0/10 keep state label "GUARD_MESH"\n')
+    return (f'block drop quick on ! {iface} inet proto {{ tcp, udp }} to {_MESH_LAN_NETS} port {{ 53, 853 }} label "GUARD_MESH_DNS"\n'
+            f'pass out quick on ! {iface} inet from {_MESH_LAN_NETS} to {_MESH_LAN_NETS} keep state label "GUARD_MESH"\n'
+            f'pass in quick on ! {iface} inet from {_MESH_LAN_NETS} to {_MESH_LAN_NETS} keep state label "GUARD_MESH"\n')
 
 def fence_rules(m,lan=None,allow_mesh_lan=False):
     ipaddress.IPv4Address(m['frontIP']);port=int(m['frontPort']);iface=m['interface'];tun=m['tun']

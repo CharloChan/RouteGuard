@@ -59,10 +59,11 @@ class LanRuleTests(unittest.TestCase):
             labels,
             ['"GUARD_UID0_OUT"', '"GUARD_UID0_OUT"', '"GUARD_LAN_DNS"', '"GUARD_LAN"', '"GUARD_LAN"', '"GUARD_P2P"', '"GUARD_TUN"', '"GUARD_MESH_DNS"', '"GUARD_MESH"', '"GUARD_MESH"', '"GUARD_BLOCK"'],
         )
+        nets = '{ 100.64.0.0/10, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }'
         mesh_dns = lines[7]
-        self.assertIn('block drop quick on ! en0 inet proto { tcp, udp } to 100.64.0.0/10 port { 53, 853 }', mesh_dns)
-        self.assertIn('pass out quick on ! en0 inet from 100.64.0.0/10 to 100.64.0.0/10 keep state', lines[8])
-        self.assertIn('pass in quick on ! en0 inet from 100.64.0.0/10 to 100.64.0.0/10 keep state', lines[9])
+        self.assertIn(f'block drop quick on ! en0 inet proto {{ tcp, udp }} to {nets} port {{ 53, 853 }}', mesh_dns)
+        self.assertIn(f'pass out quick on ! en0 inet from {nets} to {nets} keep state', lines[8])
+        self.assertIn(f'pass in quick on ! en0 inet from {nets} to {nets} keep state', lines[9])
         self.assertNotIn('inet6', rules)
         self.assertNotIn('GUARD_MESH', g.BLOCK)
 
