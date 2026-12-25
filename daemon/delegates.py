@@ -53,7 +53,7 @@ def delegate_processes(m, procs=None):
 _LSOF_NAME = re.compile(r'^n(?:\[?([0-9a-fA-F.:*]+?)\]?):(\d+)(?:->|$)')
 
 
-def socket_owners(delegates):
+def socket_owners(delegates, heartbeat=None):
     """{(local ip, local port as str): app path} for the delegates' open sockets."""
     if not delegates:
         return {}
@@ -61,6 +61,8 @@ def socket_owners(delegates):
     try:
         out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=3, check=False).stdout
     except subprocess.TimeoutExpired:
+        if heartbeat:
+            heartbeat()
         out = cmd(['/usr/sbin/lsof', '-nP', '-a', '-p', pids, '-i', '-Fpn'], timeout=5, check=False).stdout
     owners = {}
     current = None
@@ -74,5 +76,5 @@ def socket_owners(delegates):
     return owners
 
 
-def delegate_sockets(m):
-    return socket_owners(delegate_processes(m))
+def delegate_sockets(m, heartbeat=None):
+    return socket_owners(delegate_processes(m), heartbeat=heartbeat)

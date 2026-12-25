@@ -49,7 +49,10 @@ class PauseRequested(RuntimeError):
 
 def cmd(args,data=None,timeout=8,check=True):
     p=subprocess.run(args,input=data,text=True,capture_output=True,timeout=timeout)
-    if check and p.returncode:raise RuntimeError(Path(args[0]).name+' failed: '+p.stderr[-300:])
+    if check and p.returncode:
+        detail=(p.stderr or p.stdout or '').strip()[-300:]
+        msg=f'rc={p.returncode}: {detail}' if detail else f'rc={p.returncode}'
+        raise RuntimeError(Path(args[0]).name+' failed: '+msg)
     return p
 
 def atomic(path,obj):

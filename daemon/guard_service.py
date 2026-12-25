@@ -450,6 +450,11 @@ class Guard:
         if marker.exists():
             raise PowerInterruption(marker.read_text().strip())
 
+    def _touch_lease(self):
+        """Renew SleepFence's lease between completed sub-checks while a fence is active."""
+        if self.state.get('phase') in ('GUARDED', 'CHECKING', 'WAKE_CHECKING'):
+            write_lease()
+
     def check_structure(self):
         def require(value, reason):
             if not value:
@@ -468,6 +473,7 @@ class Guard:
                 lambda: require(self.fw.healthy(expected_fence), 'PF disabled or rules missing'),
                 'UID 物理锁规则存在（普通用户禁直出物理口，保留 Clash 分流）',
             )
+        self._touch_lease()
         self.checked(
             'core',
             lambda: require(self.core and self.core.poll() is None, 'fixed core unavailable'),
@@ -484,6 +490,7 @@ class Guard:
             require(re.search(r'interface:\s*' + re.escape(self.m['tun']) + r'\s', route), 'TUN route missing')
 
         self.checked('tun', tun_check, 'TUN 接口及系统路由一致')
+        self._touch_lease()
 
         def app_routes():
             rules = api(self.m, '/rules').get('rules', [])
@@ -495,7 +502,7 @@ class Guard:
 
             # System components (WebKit, login sheets) working for a protected app carry its
             # traffic under a shared system path; they are found by responsible process.
-            delegated = delegate_sockets(self.m)
+            delegated = delegate_sockets(self.m, heartbeat=self._touch_lease)
             for conn in connections(self.m):
                 meta = conn.get('metadata', {})
                 proc_path = meta.get('processPath', '')
@@ -520,12 +527,14 @@ class Guard:
             return rules
 
         rules = self.checked('app-route', app_routes, '优先规则与当前可见应用连接已核对')
+        self._touch_lease()
 
         def chain_check():
             nodes = api(self.m, '/proxies', sidecar=True)['proxies']
             require(nodes.get('GUARD_EXIT', {}).get('dialer-proxy') == 'GUARD_FRONT', 'chain changed')
 
         self.checked('chain', chain_check, '落地绑定指定前置；不代表逐跳独立连通性检测')
+        self._touch_lease()
         return {'configs': cfg, 'rules': rules}
 
     def probe(self, steady=False):

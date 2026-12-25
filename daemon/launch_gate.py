@@ -31,13 +31,23 @@ class LaunchGate:
         self.m=m;self.proofAt=None;self.lastEvidence=None;self.heartbeat=None;self.journal=BASE/'owned-santa-rules.json';self.catalog=BASE/'protected-executables.json'
         self._inventory_stat=None;self._last_full_inventory=0.0
         self._verified_stat=None;self._last_effective_check=0.0
-    def _cmd_retry(self,argv,timeout=10,check=True):
-        """Retry once on TimeoutExpired (a single slow IPC reply under load is not a policy change)."""
-        try:return cmd(argv,timeout=timeout,check=check)
-        except subprocess.TimeoutExpired:return cmd(argv,timeout=timeout,check=check)
-    def cli(self,*args):
+    def _cmd_retry(self,argv,timeout=10,check=True,retry_nonzero=False):
+        """Retry once on TimeoutExpired (and optionally on a single transient non-zero read-only query)."""
+        try:
+            res=cmd(argv,timeout=timeout,check=check)
+            if retry_nonzero and not check and res.returncode and 'No rules to export.' not in (res.stdout+res.stderr):
+                time.sleep(0.3)
+                return cmd(argv,timeout=timeout,check=check)
+            return res
+        except subprocess.TimeoutExpired:
+            return cmd(argv,timeout=timeout,check=check)
+        except RuntimeError:
+            if not retry_nonzero:raise
+            time.sleep(0.3)
+            return cmd(argv,timeout=timeout,check=check)
+    def cli(self,*args,retry_nonzero=False):
         timeout=FILEINFO_TIMEOUT if args and args[0]=='fileinfo' else 10
-        return self._cmd_retry([str(CTL),*args],timeout=timeout).stdout
+        return self._cmd_retry([str(CTL),*args],timeout=timeout,retry_nonzero=retry_nonzero).stdout
     def inventory_drifted(self):
         """Fast stat-only check for whether protected binaries changed on disk since prepare()."""
         if not self.catalog.exists():return False
@@ -48,22 +58,22 @@ class LaunchGate:
         return current is None or current!=self._inventory_stat
     def available(self):
         if not CTL.is_file():raise RuntimeError('Santa 尚未安装')
-        lines=self._cmd_retry(['/usr/bin/systemextensionsctl','list'],timeout=6).stdout.splitlines()
+        lines=self._cmd_retry(['/usr/bin/systemextensionsctl','list'],timeout=6,retry_nonzero=True).stdout.splitlines()
         if not any(TEAM in x and EXT in x and '[activated enabled]' in x for x in lines):raise RuntimeError('Santa 系统扩展尚未批准或未运行')
-        state=json.loads(self.cli('status','--json'))
+        state=json.loads(self.cli('status','--json',retry_nonzero=True))
         if state.get('daemon',{}).get('mode') is None:
             time.sleep(0.2)
-            state=json.loads(self.cli('status','--json'))
+            state=json.loads(self.cli('status','--json',retry_nonzero=True))
         if state.get('daemon',{}).get('mode')!='Monitor':raise RuntimeError('Santa must be in Monitor mode; other policy is not modified')
         if state.get('daemon',{}).get('static_rules',0):raise RuntimeError('external Santa static rules present')
         return state
     def exported(self):
         target=BASE/f'santa-rule-readback.{os.getpid()}.{threading.get_ident()}.json';target.unlink(missing_ok=True)
         try:
-            result=self._cmd_retry([str(CTL),'rule','--export',str(target)],timeout=10,check=False)
+            result=self._cmd_retry([str(CTL),'rule','--export',str(target)],timeout=10,check=False,retry_nonzero=True)
             if result.returncode:
                 if result.returncode==1 and 'No rules to export.' in result.stdout+result.stderr:
-                    stats=json.loads(self.cli('status','--json'))
+                    stats=json.loads(self.cli('status','--json',retry_nonzero=True))
                     if not any(stats.get('rule_types',{'unknown':1}).values()):return []
                 raise RuntimeError('unable to read Santa rule database')
             return json.loads(target.read_text())['rules']

@@ -80,9 +80,9 @@ from redact import redact_data
 from self_profile import SelfProfile
 
 _REAL_SLEEP = time.sleep
-BACKEND_REVISION = 61
+BACKEND_REVISION = 62
 STRUCTURE_CHECK_INTERVAL = 3.0
-LEASE_INTERVAL = 3.0
+LEASE_INTERVAL = 2.0
 STATUS_CACHE_INTERVAL = 1.0
 IDLE_STATUS_CACHE_INTERVAL = 3.0
 EXIT_PROBE_INTERVAL = 45.0
@@ -1317,8 +1317,14 @@ class Resident(Guard):
         (RUN / 'wake-at').unlink(missing_ok=True)
         self.publish_status_cache()
 
+    def _touch_lease(self):
+        """Renew SleepFence's lease between completed sub-checks while a fence is active."""
+        if self.state.get('phase') in _FENCE_PHASES:
+            self._refresh_lease(force=True)
+
     def check_structure(self, force=False):
         now = continuous()
+        self._touch_lease()
         # The physical network is checked first: a Wi-Fi switch also disturbs TUN routes for a
         # moment, and that must be classified as an environment change (hold), not a proxy fault.
         watcher = self.network_watcher
@@ -1336,6 +1342,7 @@ class Resident(Guard):
 
             self.checked('network', network_check, '物理网络与当前 DHCP 维护规则一致')
             self.last_network_check = now
+            self._touch_lease()
         snapshot = super().check_structure()
 
         def require(value, reason):

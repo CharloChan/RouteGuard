@@ -624,7 +624,7 @@ final class InputActivityMonitor: @unchecked Sendable {
     var busy: Bool { operation != nil }
     var phase: String { connected ? snapshot?.phase ?? "UNKNOWN" : "UNAVAILABLE" }
     /// The backend built from the same source as this app; `tests/test_preflight.py` keeps it equal to the daemon's.
-    static let backendRevision = 61
+    static let backendRevision = 62
     /// Any revision of this backend: enough to pause it safely and to show its state.
     var supported: Bool { connected && snapshot?.recoveryRevision != nil }
     /// App and backend are installed together, so one revision match covers every capability.

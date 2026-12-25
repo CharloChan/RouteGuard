@@ -1,5 +1,17 @@
 # 更新日志（Changelog）
 
+## v1.0.8（2026-12-24）
+
+高负载巡检看门狗误杀修复与 Santa 瞬时抖动加固版本（后台修订 REV 62，12 秒看门狗熔断红线保持不变）：
+
+### 稳定性修复
+- **根治高负载下 `monitor-lease-expired` 误杀**（[resident.py](daemon/resident.py)、[guard_service.py](daemon/guard_service.py)、[delegates.py](daemon/delegates.py)）：
+  - 在 `check_structure()` 入口、每个已完成的关键子检查后（`network` / `firewall` / `tun` / `app-route` / `chain`）以及 `delegates.py` 的 `lsof` 3 秒超时重试前，分别原地刷新 24 字节 `write_lease()`，并将稳态 `LEASE_INTERVAL` 收紧至 `2.0s`；
+  - 正常巡检高负载叠加（如同时运行大量受保护进程与 `lsof` / `pfctl` 抖动）时租约间隔始终保持 `≤ 5s`，彻底消除误杀；后台真正挂死或崩溃时 SleepFence 仍严格在 12 秒内熔断。
+- **加固 `santactl` 只读查询瞬时抖动与错误诊断**（[guardlib.py](daemon/guardlib.py)、[launch_gate.py](daemon/launch_gate.py)）：
+  - `guardlib.cmd()` 失败异常现在总是附带退出码 `rc=...` 及 `stderr / stdout` 摘要，消除空报错 `santactl failed: `；
+  - `LaunchGate` 的只读查询（`available()` / `exported()`）遇单次非零返回时等待 `0.3s` 复检一次，确认连续异常才熔断。
+
 ## v1.0.7（2026-12-24）
 
 可选 Tailscale / CGNAT 组网内网精準放行版本（后台修订 REV 61，零公网与零 DNS 泄漏边界不变）：
