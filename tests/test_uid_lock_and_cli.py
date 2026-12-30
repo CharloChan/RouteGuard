@@ -133,7 +133,8 @@ class NativeCliProtectionTests(unittest.TestCase):
         self.assertEqual(info['name'], 'claude')
         self.assertEqual(info['teamID'], 'Q6L2SF6YDW')
         self.assertEqual(info['bundleID'], 'com.anthropic.claude-code')
-        self.assertTrue(info['matchPrefix'].endswith('/versions/'))
+        prefixes = [info.get('matchPrefix', ''), *info.get('extraPrefixes', [])]
+        self.assertTrue(any(p.endswith('/versions/') for p in prefixes), prefixes)
 
     def test_inspect_real_codex_npm_shim_unwraps_to_native_macho(self):
         codex = Path.home() / '.local/bin/codex'

@@ -913,7 +913,9 @@ final class LiquidGlassMetalNSView: NSView {
             mipmapped: false
         )
         desc.usage = [.shaderRead]
-        desc.storageMode = .shared
+        // Apple Silicon & Intel integrated GPUs use unified memory (.shared);
+        // Intel Macs with discrete AMD GPUs forbid .shared textures and require .managed.
+        desc.storageMode = device.hasUnifiedMemory ? .shared : .managed
         backTexture = device.makeTexture(descriptor: desc)
         frontTexture = device.makeTexture(descriptor: desc)
         texturePixelSize = (width, height)

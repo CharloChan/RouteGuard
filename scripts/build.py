@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import plistlib
 import shutil
 import subprocess
@@ -17,6 +18,80 @@ from pathlib import Path
 
 MACOS_DEPLOYMENT_TARGET = '14.0'
 APPLE_SILICON_TARGET = f'arm64-apple-macos{MACOS_DEPLOYMENT_TARGET}'
+INTEL_TARGET = f'x86_64-apple-macos{MACOS_DEPLOYMENT_TARGET}'
+SUPPORTED_ARCHES = ('arm64', 'x86_64')
+
+
+def native_arch() -> str:
+    return 'x86_64' if platform.machine().lower() in ('x86_64', 'amd64') else 'arm64'
+
+
+def target_triple(arch: str) -> str:
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f'unsupported macOS architecture: {arch}')
+    return f'{arch}-apple-macos{MACOS_DEPLOYMENT_TARGET}'
+
+
+def resolve_arches(arch_arg: str = None, dmg: bool = False):
+    """Return tuple of target architectures: --dmg defaults to Universal 2 (arm64 + x86_64);
+    local dev builds default to the host machine's native architecture for speed."""
+    if arch_arg == 'universal' or (arch_arg is None and dmg):
+        return SUPPORTED_ARCHES
+    if arch_arg in SUPPORTED_ARCHES:
+        return (arch_arg,)
+    if arch_arg in (None, 'native'):
+        return (native_arch(),)
+    raise ValueError(f'unsupported --arch value: {arch_arg}')
+
+
+def dmg_filename(version: str, arches) -> str:
+    arch_label = 'universal' if set(arches) == set(SUPPORTED_ARCHES) else arches[0]
+    return f'RouteGuard-{version}-{arch_label}.dmg'
+
+
+def compile_swift_binary(sources, output: Path, arches, env, cache_flags, extra_flags=()):
+    """Compile Swift sources for one arch or lipo-combine arm64 + x86_64 into Universal 2."""
+    if len(arches) == 1:
+        subprocess.run(
+            [
+                'swiftc',
+                '-O',
+                '-target',
+                target_triple(arches[0]),
+                *cache_flags,
+                *extra_flags,
+                *[str(s) for s in sources],
+                '-o',
+                str(output),
+            ],
+            env=env,
+            check=True,
+        )
+        return
+    slices = []
+    try:
+        for arch in arches:
+            slice_out = output.with_name(f'{output.name}.{arch}')
+            subprocess.run(
+                [
+                    'swiftc',
+                    '-O',
+                    '-target',
+                    target_triple(arch),
+                    *cache_flags,
+                    *extra_flags,
+                    *[str(s) for s in sources],
+                    '-o',
+                    str(slice_out),
+                ],
+                env=env,
+                check=True,
+            )
+            slices.append(slice_out)
+        subprocess.run(['lipo', '-create', *[str(s) for s in slices], '-output', str(output)], check=True)
+    finally:
+        for s in slices:
+            s.unlink(missing_ok=True)
 
 ROOT = Path(__file__).resolve().parent.parent
 DAEMON_DIR = ROOT / 'daemon'
@@ -90,13 +165,18 @@ def swift_env_and_cache(tmp_root: Path):
     return env, ['-module-cache-path', str(cache_dir)]
 
 
-def build_helpers(dist: Path):
+def build_helpers(dist: Path, arches=None):
+    arches = tuple(arches) if arches else (native_arch(),)
     dist.mkdir(parents=True, exist_ok=True)
     canary_bin = dist / 'GuardExecCanary'
+    clang_arch_flags = []
+    for arch in arches:
+        clang_arch_flags.extend(['-arch', arch])
     subprocess.run(
         [
             'clang',
             '-O2',
+            *clang_arch_flags,
             f'-mmacosx-version-min={MACOS_DEPLOYMENT_TARGET}',
             str(HELPERS_DIR / 'GuardExecCanary.c'),
             '-o',
@@ -109,21 +189,13 @@ def build_helpers(dist: Path):
     sleep_bin = dist / 'SleepFence'
     with tempfile.TemporaryDirectory(prefix='routeguard-swift-', dir='/tmp') as tmp:
         env, cache_flags = swift_env_and_cache(Path(tmp))
-        subprocess.run(
-            [
-                'swiftc',
-                '-O',
-                '-target',
-                APPLE_SILICON_TARGET,
-                *cache_flags,
-                '-import-objc-header',
-                str(HELPERS_DIR / 'PowerMessages.h'),
-                str(HELPERS_DIR / 'SleepFence.swift'),
-                '-o',
-                str(sleep_bin),
-            ],
-            env=env,
-            check=True,
+        compile_swift_binary(
+            [HELPERS_DIR / 'SleepFence.swift'],
+            sleep_bin,
+            arches,
+            env,
+            cache_flags,
+            extra_flags=['-import-objc-header', str(HELPERS_DIR / 'PowerMessages.h')],
         )
     sleep_bin.chmod(0o700)
     return canary_bin, sleep_bin
@@ -169,7 +241,7 @@ def write_backend_payload_archive(dist: Path, archive_path: Path) -> Path:
 
 def read_app_version() -> str:
     plist = plistlib.loads((APP_DIR / 'Info.plist').read_bytes())
-    return str(plist.get('CFBundleShortVersionString') or '1.0.9')
+    return str(plist.get('CFBundleShortVersionString') or '1.0.10')
 
 
 # A self-signed code signing certificate with this name, created once in the login keychain,
@@ -189,7 +261,8 @@ def default_sign_identity() -> str:
     return '-'
 
 
-def build_app(dist: Path, sign_identity: str = '-', install: bool = False, portable: bool = False) -> Path:
+def build_app(dist: Path, sign_identity: str = '-', install: bool = False, portable: bool = False, arches=None) -> Path:
+    arches = tuple(arches) if arches else (native_arch(),)
     dist.mkdir(parents=True, exist_ok=True)
     app_name = '线路保护.app'
     final_app = dist / app_name
@@ -233,20 +306,13 @@ def build_app(dist: Path, sign_identity: str = '-', install: bool = False, porta
             (tools_dir / 'source-root').write_text(str(ROOT) + '\n')
 
         binary = macos_dir / 'RouteGuard'
-        subprocess.run(
-            [
-                'swiftc',
-                '-O',
-                '-target',
-                APPLE_SILICON_TARGET,
-                *cache_flags,
-                '-parse-as-library',
-                *[str(APP_DIR / f) for f in APP_SWIFT_SOURCES],
-                '-o',
-                str(binary),
-            ],
-            env=env,
-            check=True,
+        compile_swift_binary(
+            [APP_DIR / f for f in APP_SWIFT_SOURCES],
+            binary,
+            arches,
+            env,
+            cache_flags,
+            extra_flags=['-parse-as-library'],
         )
         binary.chmod(0o755)
         def strip_detritus(target: Path):
@@ -286,7 +352,7 @@ def build_app(dist: Path, sign_identity: str = '-', install: bool = False, porta
 FIRST_OPEN_GUIDE_TEXT = """线路保护（RouteGuard）安装与首次打开说明
 ========================================
 
-适用环境：Apple Silicon（M 系列芯片）· macOS 14 及以上
+适用环境：Apple Silicon（M 系列）与 Intel（x86_64）· macOS 14 及以上
 
 一、安装应用
 1. 将「线路保护.app」拖入右侧的「Applications（应用程序）」文件夹。
@@ -309,9 +375,9 @@ FIRST_OPEN_GUIDE_TEXT = """线路保护（RouteGuard）安装与首次打开说�
 """
 
 
-def build_dmg(app_path: Path, dist: Path) -> Path:
+def build_dmg(app_path: Path, dist: Path, arches=SUPPORTED_ARCHES) -> Path:
     version = read_app_version()
-    dmg_path = dist / f'RouteGuard-{version}-arm64.dmg'
+    dmg_path = dist / dmg_filename(version, arches)
     with tempfile.TemporaryDirectory(prefix='routeguard-dmg-', dir='/tmp') as tmp:
         stage = Path(tmp) / 'stage'
         stage.mkdir(parents=True)
@@ -374,7 +440,7 @@ def run_swift_tests():
         test_bin = tmp_path / 'LiveTests'
         subprocess.run(
             [
-                'swiftc', '-target', APPLE_SILICON_TARGET, '-parse-as-library', *cache_flags,
+                'swiftc', '-target', target_triple(native_arch()), '-parse-as-library', *cache_flags,
                 str(APP_DIR / 'LiveGuard.swift'),
                 str(APP_DIR / 'LiquidGlassEngine.swift'),
                 str(APP_DIR / 'GuardDesignSystem.swift'),
@@ -403,17 +469,19 @@ def run_python_tests():
 
 def main():
     parser = argparse.ArgumentParser(description='Build RouteGuard helpers, app, and verified manifest.')
+    parser.add_argument('--arch', choices=['native', 'universal', 'arm64', 'x86_64'], default=None, help='Target architecture(s): default is "universal" when --dmg is set, otherwise host native')
     parser.add_argument('--sign', default=None, help=f'Codesign identity for 线路保护.app (default: "{STABLE_SIGNING_IDENTITY}" if present, else ad-hoc "-")')
     parser.add_argument('--install-app', action='store_true', help='Install built 线路保护.app to ~/Applications')
     parser.add_argument('--portable', action='store_true', help='Omit local source-root metadata for standalone distribution')
-    parser.add_argument('--dmg', action='store_true', help='Package a self-contained distributable .dmg in dist/ (implies --portable)')
+    parser.add_argument('--dmg', action='store_true', help='Package a self-contained Universal 2 .dmg in dist/ (implies --portable)')
     parser.add_argument('--skip-app', action='store_true', help='Skip building the SwiftUI app')
     parser.add_argument('--test', action='store_true', help='Run Swift and Python test suites after building')
     args = parser.parse_args()
 
-    canary_bin, sleep_bin = build_helpers(DIST_DIR)
+    arches = resolve_arches(args.arch, dmg=args.dmg)
+    canary_bin, sleep_bin = build_helpers(DIST_DIR, arches=arches)
     manifest_path = write_manifest(DIST_DIR, canary_bin, sleep_bin)
-    print(f'Built helpers & manifest: {manifest_path}')
+    print(f'Built helpers & manifest ({", ".join(arches)}): {manifest_path}')
 
     if not args.skip_app:
         portable = args.portable or args.dmg
@@ -422,10 +490,11 @@ def main():
             sign_identity=args.sign or default_sign_identity(),
             install=args.install_app,
             portable=portable,
+            arches=arches,
         )
-        print(f'Built & verified app: {app_path}')
+        print(f'Built & verified app ({", ".join(arches)}): {app_path}')
         if args.dmg:
-            dmg_path = build_dmg(app_path, DIST_DIR)
+            dmg_path = build_dmg(app_path, DIST_DIR, arches=arches)
             print(f'Built distributable DMG: {dmg_path}')
 
     if args.test:

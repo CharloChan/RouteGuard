@@ -1,5 +1,17 @@
 # 更新日志（Changelog）
 
+## v1.0.10（2026-12-30）
+
+Apple Silicon（M 系列）+ Intel（`x86_64`）双架构 Universal 2 通用支持版本（后台修订 REV 64）：
+
+### 全 Mac 架构通用支持（Universal 2）
+- **单安装包原生支持 Apple Silicon 与 Intel Mac（macOS 14+）**（[build.py](scripts/build.py)、[ci.yml](.github/workflows/ci.yml)）：
+  - `RouteGuard` 主应用、`SleepFence` 守护进程与 `GuardExecCanary` 哨兵全部改为 `arm64 + x86_64` Universal 2 胖二进制（`--dmg` 与 GitHub Release 默认产出 `RouteGuard-1.0.10-universal.dmg`，本地开发构建仍默认本机单架构以保持编译速度，并支持 `--arch {native,universal,arm64,x86_64}` 显式指定）；
+  - `run_swift_tests()` 自动按宿主架构选择目标三元组，支持在 Intel Mac 本地直接跑全量测试；
+  - CI 同步校验全部 3 个二进制的 `lipo` 双架构切片与两个切片的 `minos 14.0`。
+- **修复 Intel 独立显卡 Metal 纹理兼容性**（[LiquidGlassEngine.swift](app/LiquidGlassEngine.swift)）：
+  - `ensureTextures()` 根据 `device.hasUnifiedMemory` 动态选用 `.shared`（Apple Silicon / Intel 核显）或 `.managed`（Intel AMD 独显），避免独显机型创建共享模式纹理失败。
+
 ## v1.0.9（2026-12-25）
 
 通用虚拟组网私有内网放行升级版本（后台修订 REV 63，零公网与零 DNS 泄漏边界不变）：
